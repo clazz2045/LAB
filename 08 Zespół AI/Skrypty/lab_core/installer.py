@@ -46,7 +46,6 @@ from .templates import (
     generate_operations_index,
     generate_projects_index,
     generate_room_readme,
-    generate_workshop_entry,
 )
 from .themes import generate_design_tokens_css, get_theme_preset
 
@@ -207,6 +206,7 @@ class UpdateResult:
     updated_items: List[str] = field(default_factory=list)
     skipped_items: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    deprecation_warnings: List[str] = field(default_factory=list)
     smoke_check_passed: bool = True
     smoke_check_output: str = ""
     error_message: Optional[str] = None
@@ -284,8 +284,7 @@ role = "daily-workbench"
 policy = "daily-journal-wip"
 name = "Warsztat"
 path = "02 Warsztat"
-color = "#d19a66"
-entry_file = "Dashboard LAB.md\"""",
+color = "#d19a66\"""",
         ]
         if enable_projects:
             rooms_parts.append("""[rooms.r03_projects]
@@ -333,8 +332,7 @@ role = "daily-workbench"
 policy = "daily-journal-wip"
 name = "Warsztat"
 path = "02 Warsztat"
-color = "#d19a66"
-entry_file = "Dashboard LAB.md\"""",
+color = "#d19a66\"""",
         ]
         if enable_projects:
             rooms_parts.append("""[rooms.r03_projects]
@@ -420,7 +418,6 @@ icloud_sync = {"true" if icloud_enabled else "false"}
 
 [storage.code_layout]
 canonical_engine = "08 Zespół AI/Skrypty"
-workshop_tools = "02 Warsztat/Skrypty"
 projects_pattern = "03 Projekty/{{project_id}}/**"
 
 [vcs]
@@ -836,16 +833,9 @@ class LabEngineInstaller:
 
     def _create_management_files(self, config: ConfigManager) -> None:
         """Generuje czyste pliki zarządcze bez danych prywatnych."""
-        # 1. Dashboard LAB
         workshop_room = config.get_room_by_role("daily-workbench")
-        workshop_file = config.vault_root / workshop_room.path / (workshop_room.entry_file or "Dashboard LAB.md")
-        if not workshop_file.exists() or self.options.force:
-            workshop_file.write_text(generate_workshop_entry(workshop_room, config), encoding="utf-8")
-            self.created.append(str(workshop_file.relative_to(config.vault_root)))
-        else:
-            self.skipped.append(str(workshop_file.relative_to(config.vault_root)))
 
-        # 2. _Spis Projektów (tylko gdy pokój istnieje)
+        # 1. _Spis Projektów (tylko gdy pokój istnieje)
         if any(r.role.lower() == "active-projects" for r in config.rooms.values()):
             projects_room = config.get_room_by_role("active-projects")
             projects_file = config.vault_root / projects_room.path / (projects_room.entry_file or "_Spis Projektów.md")
@@ -985,13 +975,7 @@ created: {time.strftime('%Y-%m-%d')}
             self.skipped.append(".obsidian/app.json (istnieje)")
 
         # 4. bookmarks.json
-        bookmarks_items = [
-            {
-                "type": "file",
-                "title": "Dashboard LAB",
-                "path": f"{config.get_room_by_role('daily-workbench').path}/Dashboard LAB.md",
-            },
-        ]
+        bookmarks_items = []
         if self.options.profile == "project":
             bookmarks_items.append({
                 "type": "file",
@@ -1048,8 +1032,12 @@ created: {time.strftime('%Y-%m-%d')}
                 self.created.append(".obsidian/plugins/")
                 sc_data = dst_plugins / "obsidian-shellcommands" / "data.json"
                 if sc_data.is_file():
+                    ai_room = config.get_room_by_role("governance-and-engine")
+                    target_theme_script = f"{ai_room.path}/Skrypty/lab_core/themes.py"
                     raw_obj = json.loads(sc_data.read_text(encoding="utf-8"))
                     replaced = _replace_str_in_json(raw_obj, str(src_obsidian.parent), str(config.vault_root))
+                    replaced = _replace_str_in_json(replaced, "08 Zespół AI/Skrypty/set_theme.py", target_theme_script)
+                    replaced = _replace_str_in_json(replaced, "08 Zespół AI/Skrypty/lab_core/themes.py", target_theme_script)
                     serialized = json.dumps(replaced, indent=2, ensure_ascii=False) + "\n"
                     json.loads(serialized)
                     sc_data.write_text(serialized, encoding="utf-8")
@@ -1091,15 +1079,13 @@ created: {time.strftime('%Y-%m-%d')}
         else:
             self.skipped.append(f"{db_room.path}/lab_master.db (istnieje)")
 
-        # Inicjalizacja Konfiguratora Wizualnego (Dashboards/Konfigurator_Wizualny_LAB.html)
+        # Inicjalizacja Konfiguratora Wizualnego (Dashboards/Konfigurator_Wizualny_<instance>.html)
         dash_dir = config.vault_root / db_room.path / "Dashboards"
         dash_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            from build_visual_configurator import build_configurator
-            cfg_html = build_configurator(vault_root=config.vault_root)
-            self.created.append(str(cfg_html.relative_to(config.vault_root)))
-        except Exception:
-            pass
+        from lab_core.themes import build_visual_configurator
+
+        cfg_html = build_visual_configurator(vault_root=config.vault_root)
+        self.created.append(str(cfg_html.relative_to(config.vault_root)))
 
     def _remap_role_path(self, rel: Path) -> Path:
         """Podmienia imię w folderze roli agenta na wybrane w opcjach instalacji.
@@ -1607,6 +1593,52 @@ def _resolve_update_payload(
     return payload_root, src_skrypty, (src_hooks if src_hooks.is_file() else None)
 
 
+def _detect_deprecated_artifacts(target: Path, config_mgr: ConfigManager) -> List[str]:
+    """Wykrywa wycofane artefakty i przestarzałe klucze konfiguracji (tylko odczyt, bez modyfikacji)."""
+    deprecations: List[str] = []
+
+    ws_room = None
+    try:
+        ws_room = config_mgr.get_room_by_role("daily-workbench")
+    except ConfigError:
+        try:
+            ws_room = config_mgr.get_room("02")
+        except ConfigError:
+            ws_room = None
+
+    ws_rel = ws_room.path if ws_room is not None else "02 Warsztat"
+    ws_dir = target / ws_rel
+    archive_hint = f"{ws_rel}/_archiwum/"
+
+    if ws_dir.is_dir():
+        for deprecated_name in ("Dashboard LAB.md", "Narzędziownia.md"):
+            cand = ws_dir / deprecated_name
+            if cand.is_file():
+                deprecations.append(
+                    f"Wycofany plik '{ws_rel}/{deprecated_name}' — przenieś go ręcznie do '{archive_hint}'."
+                )
+        ws_scripts = ws_dir / "Skrypty"
+        if ws_scripts.is_dir():
+            deprecations.append(
+                f"Wycofany katalog '{ws_rel}/Skrypty/' — przenieś potrzebne skrypty do projektu lub usuń katalog."
+            )
+
+    raw_data = getattr(config_mgr, "_raw_data", {})
+    if isinstance(raw_data, dict):
+        code_layout = raw_data.get("storage", {}).get("code_layout", {})
+        if isinstance(code_layout, dict) and "workshop_tools" in code_layout:
+            deprecations.append(
+                "Przestarzały klucz 'workshop_tools' w [storage.code_layout] pliku lab.config.toml — usuń go ręcznie."
+            )
+
+    if ws_room is not None and ws_room.entry_file == "Dashboard LAB.md":
+        deprecations.append(
+            f"Przestarzały klucz 'entry_file = \"Dashboard LAB.md\"' w sekcji pokoju '{ws_room.id}' pliku lab.config.toml — usuń go ręcznie."
+        )
+
+    return deprecations
+
+
 def update_engine(
     vault_root: Path | str,
     payload_source: Optional[Union[Path, str]] = None,
@@ -1650,6 +1682,7 @@ def update_engine(
         )
 
     target_skrypty = target / ai_room.path / "Skrypty"
+    deprecation_warnings = _detect_deprecated_artifacts(target, config_mgr)
 
     try:
         with tempfile.TemporaryDirectory(prefix="lab_update_") as tmp:
@@ -1778,6 +1811,7 @@ def update_engine(
             updated_items=updated_items,
             skipped_items=skipped_items,
             warnings=warnings,
+            deprecation_warnings=deprecation_warnings,
             smoke_check_passed=False,
             error_message=f"Błąd podczas aktualizacji silnika: {exc}",
         )
@@ -1816,6 +1850,7 @@ def update_engine(
         updated_items=updated_items,
         skipped_items=skipped_items,
         warnings=warnings,
+        deprecation_warnings=deprecation_warnings,
         smoke_check_passed=smoke_ok,
         smoke_check_output=smoke_output,
         error_message=err_msg,
@@ -1850,6 +1885,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"{status_icon} Aktualizacja LAB ({res.vault_root}) w {res.elapsed_seconds}s")
         print(f"   Zaktualizowano plików : {len(res.updated_items)}")
         print(f"   Pominięto (aktualne)  : {len(res.skipped_items)}")
+        if res.deprecation_warnings:
+            print("\n⚠️  Wykryto wycofane elementy (bez automatycznej modyfikacji):")
+            for w in res.deprecation_warnings:
+                print(f"   - {w}")
         if res.smoke_check_output:
             print("\n--- Smoke Check (check_quality.py --summary) ---")
             print(res.smoke_check_output)

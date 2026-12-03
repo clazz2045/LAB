@@ -69,7 +69,6 @@ from .templates import (
     generate_operations_index,
     generate_projects_index,
     generate_room_readme,
-    generate_workshop_entry,
 )
 from .diagnostics import (
     DiagnosticItem,
@@ -86,6 +85,7 @@ from .schema import (
     SCHEMA_SQL,
     get_master_db_connection,
     init_master_db,
+    open_master_db_readonly,
     verify_master_db,
 )
 from .installer import (
@@ -183,7 +183,6 @@ __all__ = [
     "generate_room_readme",
     "generate_projects_index",
     "generate_operations_index",
-    "generate_workshop_entry",
     "generate_agents_contract",
     # diagnostics
     "DiagnosticItem",
@@ -199,6 +198,7 @@ __all__ = [
     "EXPECTED_TABLES",
     "get_master_db_connection",
     "init_master_db",
+    "open_master_db_readonly",
     "verify_master_db",
     # installer
     "InstallerError",

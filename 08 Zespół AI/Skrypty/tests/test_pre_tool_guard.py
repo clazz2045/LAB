@@ -140,14 +140,12 @@ class TestCoordinatorReadGuard(unittest.TestCase):
         (self.temp_vault / "02 Warsztat" / "Notatka robocza.md").write_text("# Notatka", encoding="utf-8")
         (self.temp_vault / "03 Projekty" / "PR-021" / "progress-report.md").parent.mkdir(parents=True, exist_ok=True)
         (self.temp_vault / "03 Projekty" / "PR-021" / "progress-report.md").write_text("# Report", encoding="utf-8")
-        (self.temp_vault / "03 Projekty" / "PR-021" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "PR-021 Testowy.md").write_text("# Karta PR", encoding="utf-8")
         (self.temp_vault / "03 Projekty" / "PR-021" / "README.md").write_text("# Readme", encoding="utf-8")
-        (self.temp_vault / "03 Projekty" / "PR-021" / "STATUS.md").write_text("# Status", encoding="utf-8")
         (self.temp_vault / "04 Operacje" / "OP-009" / "progress-report.md").parent.mkdir(parents=True, exist_ok=True)
         (self.temp_vault / "04 Operacje" / "OP-009" / "progress-report.md").write_text("# Report", encoding="utf-8")
-        (self.temp_vault / "04 Operacje" / "OP-009" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "OP-009 Operacja.md").write_text("# Karta OP", encoding="utf-8")
         (self.temp_vault / "04 Operacje" / "OP-009" / "README.md").write_text("# Readme", encoding="utf-8")
-        (self.temp_vault / "04 Operacje" / "OP-009" / "STATUS.md").write_text("# Status", encoding="utf-8")
         (self.temp_vault / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "11" / "session.md").write_text("# Dziennik", encoding="utf-8")
         (self.temp_vault / "08 Zespół AI" / "Skrypty" / "session_bootstrap.py").write_text("# Code", encoding="utf-8")
         (self.temp_vault / "08 Zespół AI" / "Skrypty" / "tests" / "test_dummy.py").write_text("# Test", encoding="utf-8")
@@ -222,20 +220,20 @@ class TestCoordinatorReadGuard(unittest.TestCase):
             self.assertIn("Koordynator może czytać wyłącznie pliki Agendy Roboczej", res.get("reason", ""))
 
     def test_allowed_management_files_in_projects_and_operations(self) -> None:
-        """Koordynator może czytać pliki zarządcze (progress-report.md, PLAN.md, README.md, STATUS.md) w 03 Projekty oraz 04 Operacje."""
+        """Koordynator może czytać karty (PR-*.md, OP-*.md) oraz progress-report.md i README.md w 03 Projekty oraz 04 Operacje."""
+        (self.temp_vault / "03 Projekty" / "PR-021" / "pr-021-lowercase.md").write_text("# Karta lower", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "op-009.md").write_text("# Karta op lower", encoding="utf-8")
         management_paths = [
             "03 Projekty/PR-021/progress-report.md",
-            "03 Projekty/PR-021/PLAN.md",
+            "03 Projekty/PR-021/PR-021 Testowy.md",
             "03 Projekty/PR-021/README.md",
-            "03 Projekty/PR-021/STATUS.md",
             "04 Operacje/OP-009/progress-report.md",
-            "04 Operacje/OP-009/PLAN.md",
+            "04 Operacje/OP-009/OP-009 Operacja.md",
             "04 Operacje/OP-009/README.md",
-            "04 Operacje/OP-009/STATUS.md",
             # Wielkość liter (case-insensitivity)
-            "03 Projekty/PR-021/plan.md",
+            "03 Projekty/PR-021/pr-021-lowercase.md",
+            "04 Operacje/OP-009/op-009.md",
             "03 Projekty/PR-021/readme.md",
-            "03 Projekty/PR-021/status.md",
         ]
         for path_str in management_paths:
             reset_coordinator_read_counter(state_file=self.state_file)
@@ -247,10 +245,42 @@ class TestCoordinatorReadGuard(unittest.TestCase):
                 res = evaluate_pre_tool(payload, vault_root=self.temp_vault, state_file=self.state_file)
                 self.assertEqual(res.get("decision"), "allow", f"Powinien zezwolić na odczyt pliku zarządczego: {path_str}")
 
+    def test_disallowed_legacy_and_non_card_files_in_projects_and_operations(self) -> None:
+        """Usunięte PLAN.md/STATUS.md oraz inne pliki niepasujące do wzorca PR-*.md/OP-*.md w 03/04 są blokowane."""
+        (self.temp_vault / "03 Projekty" / "PR-021" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "STATUS.md").write_text("# Status", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "notatka-robocza.md").write_text("# Robocza", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "PR-abc.md").write_text("# Brak cyfr", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "PR-021.py").write_text("# Kod", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "STATUS.md").write_text("# Status", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "OP-xyz.txt").write_text("txt", encoding="utf-8")
+
+        disallowed_paths = [
+            "03 Projekty/PR-021/PLAN.md",
+            "03 Projekty/PR-021/STATUS.md",
+            "03 Projekty/PR-021/plan.md",
+            "03 Projekty/PR-021/status.md",
+            "03 Projekty/PR-021/notatka-robocza.md",
+            "03 Projekty/PR-021/PR-abc.md",
+            "03 Projekty/PR-021/PR-021.py",
+            "04 Operacje/OP-009/PLAN.md",
+            "04 Operacje/OP-009/STATUS.md",
+            "04 Operacje/OP-009/OP-xyz.txt",
+        ]
+        for path_str in disallowed_paths:
+            reset_coordinator_read_counter(state_file=self.state_file)
+            payload = {
+                "toolCall": {"name": "read_file", "args": {"Path": path_str}},
+                "transcriptPath": str(self.coord_transcript),
+            }
+            res = evaluate_pre_tool(payload, vault_root=self.temp_vault, state_file=self.state_file)
+            self.assertEqual(res.get("decision"), "deny", f"Powinien zablokować niedozwolony plik w 03/04: {path_str}")
+
     def test_disallowed_management_files_outside_projects_and_operations(self) -> None:
-        """Pliki o nazwach zarządczych (np. README.md, PLAN.md) poza 03 Projekty i 04 Operacje są nadal blokowane."""
+        """Pliki o nazwach zarządczych i kart (np. README.md, PR-021.md) poza 03 Projekty i 04 Operacje są nadal blokowane."""
         (self.temp_vault / "05 Baza Wiedzy" / "README.md").write_text("# Readme", encoding="utf-8")
-        (self.temp_vault / "05 Baza Wiedzy" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "05 Baza Wiedzy" / "PR-021 Karta.md").write_text("# Karta", encoding="utf-8")
         (self.temp_vault / "05 Baza Wiedzy" / "progress-report.md").write_text("# Report", encoding="utf-8")
         (self.temp_vault / "05 Baza Wiedzy" / "Projekty").mkdir(parents=True, exist_ok=True)
         (self.temp_vault / "05 Baza Wiedzy" / "Projekty" / "README.md").write_text("# Readme sub", encoding="utf-8")
@@ -258,11 +288,12 @@ class TestCoordinatorReadGuard(unittest.TestCase):
 
         outside_paths = [
             "05 Baza Wiedzy/README.md",
-            "05 Baza Wiedzy/PLAN.md",
+            "05 Baza Wiedzy/PR-021 Karta.md",
             "05 Baza Wiedzy/progress-report.md",
             "05 Baza Wiedzy/Projekty/README.md",
             "README.md",
             "/opt/external_workspace/03 Projekty/PR-001/README.md",
+            "03 Projekty/PR-021/../../05 Baza Wiedzy/PR-021 Karta.md",
         ]
         for path_str in outside_paths:
             reset_coordinator_read_counter(state_file=self.state_file)
@@ -422,20 +453,20 @@ class TestCoordinatorReadCounterGuard(unittest.TestCase):
         """Odczyty plików zarządczych z 03 Projekty oraz 04 Operacje zużywają limit 2 odczytów."""
         (self.temp_vault / "03 Projekty" / "PR-021").mkdir(parents=True, exist_ok=True)
         (self.temp_vault / "03 Projekty" / "PR-021" / "progress-report.md").write_text("# Report", encoding="utf-8")
-        (self.temp_vault / "03 Projekty" / "PR-021" / "PLAN.md").write_text("# Plan", encoding="utf-8")
+        (self.temp_vault / "03 Projekty" / "PR-021" / "PR-021 Test.md").write_text("# Karta PR", encoding="utf-8")
         (self.temp_vault / "04 Operacje" / "OP-009").mkdir(parents=True, exist_ok=True)
-        (self.temp_vault / "04 Operacje" / "OP-009" / "STATUS.md").write_text("# Status", encoding="utf-8")
+        (self.temp_vault / "04 Operacje" / "OP-009" / "OP-009 Operacja.md").write_text("# Karta OP", encoding="utf-8")
 
         p1 = {
             "toolCall": {"name": "read_file", "args": {"Path": "03 Projekty/PR-021/progress-report.md"}},
             "transcriptPath": str(self.coord_transcript),
         }
         p2 = {
-            "toolCall": {"name": "read_file", "args": {"Path": "03 Projekty/PR-021/PLAN.md"}},
+            "toolCall": {"name": "read_file", "args": {"Path": "03 Projekty/PR-021/PR-021 Test.md"}},
             "transcriptPath": str(self.coord_transcript),
         }
         p3 = {
-            "toolCall": {"name": "read_file", "args": {"Path": "04 Operacje/OP-009/STATUS.md"}},
+            "toolCall": {"name": "read_file", "args": {"Path": "04 Operacje/OP-009/OP-009 Operacja.md"}},
             "transcriptPath": str(self.coord_transcript),
         }
 
@@ -471,7 +502,6 @@ class TestCoordinatorWriteGuard(unittest.TestCase):
     def test_allowed_writes(self) -> None:
         allowed = [
             "02 Warsztat/2026-11-12 – Agenda Robocza.md",
-            "02 Warsztat/Dashboard LAB.md",
             "/tmp/temp_output.json",
             str(Path.home() / ".gemini" / "antigravity" / "brain" / "session" / "artifact.md"),
         ]
@@ -492,6 +522,7 @@ class TestCoordinatorWriteGuard(unittest.TestCase):
         denied = [
             "AGENTS.md",
             "lab.config.toml",
+            "02 Warsztat/Dashboard LAB.md",
             "08 Zespół AI/Skrypty/test.py",
             "05 Baza Wiedzy/nowa.md",
             "03 Projekty/PR-017/nowy.md",

@@ -475,6 +475,178 @@ class TestStopGuard(unittest.TestCase):
         })
         self.assertEqual(res_pass.get("decision"), "allow")
 
+    def test_gate_regexes_recognize_lab_core_subagents(self) -> None:
+        """Regexy bramki rozpoznają zarówno subagent_gate.py, jak i python3 -m lab_core.subagents."""
+        empty_vault = self.temp_dir / "empty_vault_mod"
+        empty_vault.mkdir(parents=True)
+
+        steps_missing_audit = [
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 -m lab_core.subagents --agent Maks --task-type code --auto-bind"},
+                    }
+                ],
+            },
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/checkpoint"},
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Zamykam.\n\n🧠 100k / 250k (40.0%) 🟢",
+            },
+        ]
+        self._write_transcript(steps_missing_audit)
+        res_block = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(empty_vault),
+        })
+        self.assertEqual(res_block.get("decision"), "continue")
+
+        steps_with_audit = [
+            steps_missing_audit[0],
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 -m lab_core.subagents --agent Ada --task-type audit --auto-bind"},
+                    }
+                ],
+            },
+            steps_missing_audit[1],
+            steps_missing_audit[2],
+        ]
+        self._write_transcript(steps_with_audit)
+        res_pass = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(empty_vault),
+        })
+        self.assertEqual(res_pass.get("decision"), "allow")
+
+    def test_evaluate_stop_blocks_unregistered_subagent_response_even_with_invoke(self) -> None:
+        """Niezarejestrowana odpowiedź subagenta w turze blokuje Stop niezależnie od invoke_count (z Loop Breakerem)."""
+        from lab_core.schema import init_master_db, log_subagent_dispatch
+
+        vault_dir = self.temp_dir / "vault_unreg"
+        db_dir = vault_dir / "07 Bazy Danych"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "lab_master.db"
+        init_master_db(db_path, instance_name="LAB")
+
+        sub_id = "sub-unregistered-42"
+        steps = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Sprawdź"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Klara"}}],
+            },
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T08:00:00Z sender={sub_id} content=Wynik\n</SYSTEM_MESSAGE>",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Gotowe.\n\n🧠 100k / 250k (40.0%) 🟢",
+            },
+        ]
+        self._write_transcript(steps)
+
+        # 1. Brak wpisu w subagent_dispatches -> blokada mimo invoke_count == 1
+        res_block = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_block.get("decision"), "continue")
+        self.assertIn(sub_id, res_block.get("reason", ""))
+
+        # 2. Loop Breaker (executionNum > 1) -> allow
+        res_loop = evaluate_stop({
+            "executionNum": 2,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_loop.get("decision"), "allow")
+
+        # 3. Po rejestracji w subagent_dispatches -> allow
+        log_subagent_dispatch(db_path, "Klara", "research", "accepted", 100, "OK", subagent_id=sub_id)
+        res_ok = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_ok.get("decision"), "allow")
+
+    def test_has_unverified_maks_code_isolates_by_session_id(self) -> None:
+        """Wpis Maks/code z innej sesji (session_id) nie blokuje bieżącej sesji przy checkpoincie."""
+        from lab_core.schema import init_master_db, log_subagent_dispatch
+
+        vault_dir = self.temp_dir / "vault_sess_iso"
+        db_dir = vault_dir / "07 Bazy Danych"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "lab_master.db"
+        init_master_db(db_path, instance_name="LAB")
+        log_subagent_dispatch(db_path, "Maks", "code", "accepted", 100, "OK", session_id="other-session-1")
+
+        cur_tr = self.temp_dir / "cur-session-99" / ".system_generated" / "logs" / "transcript.jsonl"
+        cur_tr.parent.mkdir(parents=True, exist_ok=True)
+        cur_steps = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/checkpoint"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Zamykam.\n\n🧠 100k / 250k (40.0%) 🟢",
+            },
+        ]
+        cur_tr.write_text("\n".join(json.dumps(s) for s in cur_steps) + "\n", encoding="utf-8")
+
+        old_cid = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        old_meta = os.environ.pop("ANTIGRAVITY_SOURCE_METADATA", None)
+        try:
+            res_other = evaluate_stop({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": str(cur_tr),
+                "vaultRoot": str(vault_dir),
+            })
+            self.assertEqual(res_other.get("decision"), "allow")
+
+            # Wpis dla bieżącej sesji blokuje
+            log_subagent_dispatch(db_path, "Maks", "code", "accepted", 100, "OK", session_id="cur-session-99")
+            res_cur = evaluate_stop({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": str(cur_tr),
+                "vaultRoot": str(vault_dir),
+            })
+            self.assertEqual(res_cur.get("decision"), "continue")
+        finally:
+            if old_cid is not None:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = old_cid
+            if old_meta is not None:
+                os.environ["ANTIGRAVITY_SOURCE_METADATA"] = old_meta
+
 
 if __name__ == "__main__":
     unittest.main()

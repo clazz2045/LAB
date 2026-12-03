@@ -83,12 +83,11 @@ class TestLabInstaller(unittest.TestCase):
         self.assertTrue((self.target / "06 Zasoby" / "Dokumenty").is_dir())
 
         # 3. Kanoniczne pliki zarządcze
-        workshop_md = self.target / "02 Warsztat" / "Dashboard LAB.md"
         projects_md = self.target / "03 Projekty" / "_Spis Projektów.md"
         operations_md = self.target / "04 Operacje" / "_Spis Operacji.md"
         agents_md = self.target / "AGENTS.md"
 
-        self.assertTrue(workshop_md.is_file())
+        self.assertFalse((self.target / "02 Warsztat" / "Dashboard LAB.md").exists())
         self.assertTrue(projects_md.is_file())
         self.assertTrue(operations_md.is_file())
         self.assertTrue(agents_md.is_file())
@@ -99,9 +98,9 @@ class TestLabInstaller(unittest.TestCase):
         self.assertNotIn("Zbigniew", agents_content)
         self.assertNotIn("PR-002 Moja Muzyka", agents_content)
 
-        workshop_content = workshop_md.read_text(encoding="utf-8")
-        self.assertIn("NEW_INSTANCE", workshop_content)
-        self.assertNotIn("Zbigniew", workshop_content)
+        projects_content = projects_md.read_text(encoding="utf-8")
+        self.assertIn("NEW_INSTANCE", projects_content)
+        self.assertNotIn("Zbigniew", projects_content)
 
         # 5. Konfiguracja .obsidian/
         obs_dir = self.target / ".obsidian"
@@ -133,6 +132,8 @@ class TestLabInstaller(unittest.TestCase):
         bkm = json.loads((obs_dir / "bookmarks.json").read_text(encoding="utf-8"))
         self.assertIn("items", bkm)
         self.assertGreaterEqual(len(bkm["items"]), 4)
+        bookmark_paths = [item.get("path", "") for item in bkm["items"]]
+        self.assertFalse(any("Dashboard LAB.md" in p for p in bookmark_paths))
 
         # 6. Dziewicza baza SQLite Kingi
         db_path = self.target / "07 Bazy Danych" / "lab_master.db"
@@ -182,7 +183,7 @@ class TestLabInstaller(unittest.TestCase):
         self.assertFalse((self.target / "06 Zasoby").exists())
 
         # 2. Pliki zarządcze
-        self.assertTrue((self.target / "02 Warsztat" / "Dashboard LAB.md").is_file())
+        self.assertFalse((self.target / "02 Warsztat" / "Dashboard LAB.md").exists())
         self.assertTrue((self.target / "02 Warsztat" / "Dashboard Projektu.md").is_file())
         self.assertTrue((self.target / "03 Projekty" / "_Spis Projektów.md").is_file())
         self.assertFalse((self.target / "04 Operacje" / "_Spis Operacji.md").exists())
@@ -219,14 +220,14 @@ class TestLabInstaller(unittest.TestCase):
     def test_idempotence_and_force_flag(self):
         # Pierwsza instalacja
         install_lab_vault(target_dir=self.target, instance_name="IDEM_TEST", skip_preflight=True, copy_engine=False)
-        test_file = self.target / "02 Warsztat" / "Dashboard LAB.md"
+        test_file = self.target / "03 Projekty" / "_Spis Projektów.md"
         test_file.write_text("MOJA_ZMIANA", encoding="utf-8")
 
         # Druga instalacja bez force -> powinna pominąć plik
         res2 = install_lab_vault(target_dir=self.target, instance_name="IDEM_TEST", force=False, skip_preflight=True, copy_engine=False)
         self.assertTrue(res2.success)
         self.assertEqual(test_file.read_text(encoding="utf-8"), "MOJA_ZMIANA")
-        self.assertTrue(any("Dashboard LAB.md" in s for s in res2.skipped_items))
+        self.assertTrue(any("_Spis Projektów.md" in s for s in res2.skipped_items))
 
         # Trzecia instalacja z force=True -> powinna nadpisać plik
         res3 = install_lab_vault(target_dir=self.target, instance_name="IDEM_TEST", force=True, skip_preflight=True, copy_engine=False)
@@ -679,6 +680,134 @@ class TestConfigPortability(unittest.TestCase):
             row = conn2.execute("SELECT val FROM _user_marker;").fetchone()
             conn2.close()
             self.assertEqual(row, ("zachowano",))
+            self.assertEqual(upd.deprecation_warnings, [])
+
+    def test_update_engine_warns_on_deprecated_artifacts_without_modifying_them(self):
+        import io
+        import zipfile
+        from contextlib import redirect_stdout
+        from lab_core.installer import main as installer_main, update_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            vault = tmp_path / "LegacyVault"
+            res_inst = LabEngineInstaller(
+                InstallOptions(
+                    target_dir=vault,
+                    skip_preflight=True,
+                    copy_engine=True,
+                )
+            ).run()
+            self.assertTrue(res_inst.success, res_inst.error_message)
+
+            # Dodaj wycofane pliki i katalog w 02 Warsztat/
+            ws_dir = vault / "02 Warsztat"
+            dash_file = ws_dir / "Dashboard LAB.md"
+            dash_file.write_text("# Stary Dashboard\n", encoding="utf-8")
+            tools_file = ws_dir / "Narzędziownia.md"
+            tools_file.write_text("# Stara Narzędziownia\n", encoding="utf-8")
+            ws_scripts = ws_dir / "Skrypty"
+            ws_scripts.mkdir(parents=True, exist_ok=True)
+            (ws_scripts / "README.md").write_text("# Skrypty\n", encoding="utf-8")
+
+            # Dodaj przestarzałe klucze w lab.config.toml
+            cfg_path = vault / "lab.config.toml"
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            cfg_text = cfg_text.replace(
+                '[storage.code_layout]\ncanonical_engine = "08 Zespół AI/Skrypty"',
+                '[storage.code_layout]\ncanonical_engine = "08 Zespół AI/Skrypty"\nworkshop_tools = "02 Warsztat/Skrypty"',
+            )
+            cfg_text = cfg_text.replace(
+                '[rooms.r02_workshop]\nid = "r02_workshop"',
+                '[rooms.r02_workshop]\nid = "r02_workshop"',
+            ).replace(
+                'path = "02 Warsztat"\ncolor = "#d19a66"',
+                'path = "02 Warsztat"\ncolor = "#d19a66"\nentry_file = "Dashboard LAB.md"',
+            )
+            cfg_path.write_text(cfg_text, encoding="utf-8")
+
+            # Zbuduj paczkę ZIP
+            zip_path = tmp_path / "LAB-Installer.zip"
+            src_skrypty = Path(__file__).resolve().parent.parent
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in src_skrypty.rglob("*"):
+                    if not p.is_file() or any(part in {"__pycache__", ".pytest_cache"} for part in p.parts) or p.suffix == ".pyc":
+                        continue
+                    rel = p.relative_to(src_skrypty)
+                    zf.write(p, arcname=f".lab-payload/08 Zespół AI/Skrypty/{rel.as_posix()}")
+
+            upd = update_engine(vault_root=vault, payload_source=zip_path, run_smoke_check=False)
+            self.assertTrue(upd.success, upd.error_message)
+            self.assertEqual(len(upd.deprecation_warnings), 5)
+            joined = "\n".join(upd.deprecation_warnings)
+            self.assertIn("Dashboard LAB.md", joined)
+            self.assertIn("Narzędziownia.md", joined)
+            self.assertIn("02 Warsztat/Skrypty/", joined)
+            self.assertIn("workshop_tools", joined)
+            self.assertIn('entry_file = "Dashboard LAB.md"', joined)
+
+            # Weryfikacja nienaruszalności plików użytkownika i lab.config.toml
+            self.assertTrue(dash_file.is_file())
+            self.assertEqual(dash_file.read_text(encoding="utf-8"), "# Stary Dashboard\n")
+            self.assertTrue(tools_file.is_file())
+            self.assertTrue(ws_scripts.is_dir())
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_text)
+
+            # Weryfikacja wypisu CLI w installer.main()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = installer_main(["--update", "--vault-root", str(vault), "--payload", str(zip_path), "--no-smoke-check"])
+            self.assertEqual(rc, 0)
+            cli_out = buf.getvalue()
+            self.assertIn("Wykryto wycofane elementy", cli_out)
+            self.assertIn("Dashboard LAB.md", cli_out)
+
+    def test_update_engine_no_deprecation_warnings_on_clean_vault(self):
+        import zipfile
+        from lab_core.installer import update_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            vault = tmp_path / "CleanVault"
+            res_inst = LabEngineInstaller(
+                InstallOptions(
+                    target_dir=vault,
+                    skip_preflight=True,
+                    copy_engine=True,
+                )
+            ).run()
+            self.assertTrue(res_inst.success, res_inst.error_message)
+
+            zip_path = tmp_path / "LAB-Installer.zip"
+            src_skrypty = Path(__file__).resolve().parent.parent
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in src_skrypty.rglob("*"):
+                    if not p.is_file() or any(part in {"__pycache__", ".pytest_cache"} for part in p.parts) or p.suffix == ".pyc":
+                        continue
+                    rel = p.relative_to(src_skrypty)
+                    zf.write(p, arcname=f".lab-payload/08 Zespół AI/Skrypty/{rel.as_posix()}")
+
+            upd = update_engine(vault_root=vault, payload_source=zip_path, run_smoke_check=False)
+            self.assertTrue(upd.success, upd.error_message)
+            self.assertEqual(upd.deprecation_warnings, [])
+
+    def test_lab_init_bridge_import_succeeds(self):
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[3]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import lab_init; assert hasattr(lab_init, 'init_environment'); assert not hasattr(lab_init, 'generate_workshop_entry')",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"Błąd importu lab_init: {proc.stderr}")
 
     def test_update_launchers_and_cli_templates(self):
         import ast
@@ -715,6 +844,279 @@ class TestConfigPortability(unittest.TestCase):
         self.assertIn("check_quality.py", agents_md)
         self.assertIn("Codex CLI", agents_md)
         self.assertIn("zrób checkpoint", agents_md)
+
+    def test_shellcommands_theme_scripts_exist_and_run_from_external_cwd(self):
+        import subprocess
+        from lab_core.themes import THEME_PRESETS
+
+        sc_file = _root_dir / ".obsidian" / "plugins" / "obsidian-shellcommands" / "data.json"
+        if not sc_file.is_file():
+            self.skipTest("Brak wtyczki obsidian-shellcommands w skarbcu.")
+
+        data = json.loads(sc_file.read_text(encoding="utf-8"))
+        theme_cmds = [
+            sc for sc in data.get("shell_commands", [])
+            if str(sc.get("id", "")).startswith("lab-theme-")
+        ]
+        self.assertGreater(len(theme_cmds), 0)
+        themes_script = _root_dir / "08 Zespół AI" / "Skrypty" / "lab_core" / "themes.py"
+        self.assertTrue(themes_script.is_file())
+
+        for sc in theme_cmds:
+            theme_key = sc["id"].removeprefix("lab-theme-")
+            self.assertIn(theme_key, THEME_PRESETS)
+            cmd_str = sc.get("platform_specific_commands", {}).get("default", "")
+            self.assertIn("08 Zespół AI/Skrypty/lab_core/themes.py", cmd_str)
+            self.assertNotIn("set_theme.py", cmd_str)
+
+        with tempfile.TemporaryDirectory() as tmp_vault, tempfile.TemporaryDirectory() as ext_cwd:
+            vault = Path(tmp_vault)
+            src_cfg = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            (vault / "lab.config.toml").write_text(src_cfg, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(themes_script), "tokyonight", "--vault-root", str(vault)],
+                cwd=ext_cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            css_file = vault / ".obsidian" / "snippets" / "lab-design-tokens.css"
+            self.assertTrue(css_file.is_file())
+            self.assertIn("Tokyo Night", css_file.read_text(encoding="utf-8"))
+
+    def test_visual_configurator_html_uses_canonical_theme_script(self):
+        html_file = _root_dir / "07 Bazy Danych" / "Dashboards" / "Konfigurator_Wizualny_LAB.html"
+        if not html_file.is_file():
+            self.skipTest("Brak pliku Konfigurator_Wizualny_LAB.html")
+        html_txt = html_file.read_text(encoding="utf-8")
+        self.assertIn("obsidian-shellcommands:shell-command-lab-theme-", html_txt)
+        self.assertIn("08 Zespół AI/Skrypty/lab_core/themes.py", html_txt)
+        self.assertNotIn("set_theme.py", html_txt)
+
+    def test_set_theme_negative_nonexistent_via_import(self):
+        from lab_core.themes import set_theme
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            rc = set_theme("nonexistent_theme_xyz", vault_root=Path(tmp_vault))
+            self.assertEqual(rc, 1)
+
+    def test_build_visual_configurator_uses_instance_name_and_syncs_appearance(self):
+        from lab_core.themes import build_visual_configurator, set_theme
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            cfg_txt = cfg_txt.replace('instance_name = "LAB"', 'instance_name = "TestVault"', 1)
+            cfg_txt = cfg_txt.replace('theme_mode = "system"', 'theme_mode = "light"', 1)
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+            (vault / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (vault / ".obsidian" / "appearance.json").write_text(
+                json.dumps({"theme": "system", "enabledCssSnippets": []}),
+                encoding="utf-8",
+            )
+
+            out_html = build_visual_configurator(vault_root=vault)
+            self.assertEqual(out_html.name, "Konfigurator_Wizualny_TestVault.html")
+            self.assertTrue(out_html.is_file())
+            html_txt = out_html.read_text(encoding="utf-8")
+            self.assertIn('"TestVault"', html_txt)
+            self.assertIn("08 Zespół AI/Skrypty/lab_core/themes.py", html_txt)
+            self.assertNotIn("set_theme.py", html_txt)
+
+            rc = set_theme("tokyonight", vault_root=vault)
+            self.assertEqual(rc, 0)
+            updated_cfg = (vault / "lab.config.toml").read_text(encoding="utf-8")
+            self.assertIn('theme_mode = "dark"', updated_cfg)
+            app_data = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+            self.assertEqual(app_data["theme"], "obsidian")
+            self.assertIn("lab-design-tokens", app_data["enabledCssSnippets"])
+
+    def test_set_theme_system_mode_preserves_palettes_and_generates_split_css(self):
+        from lab_core.themes import set_theme
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+            (vault / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (vault / ".obsidian" / "appearance.json").write_text(
+                json.dumps({"theme": "obsidian", "enabledCssSnippets": []}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(set_theme("dawn", vault_root=vault, mode="system"), 0)
+            self.assertEqual(set_theme("dracula", vault_root=vault, mode="auto"), 0)
+            self.assertEqual(set_theme(None, vault_root=vault, mode="system"), 0)
+
+            updated_cfg = (vault / "lab.config.toml").read_text(encoding="utf-8")
+            self.assertIn('theme_mode = "system"', updated_cfg)
+            self.assertIn('theme_preset_light = "dawn"', updated_cfg)
+            self.assertIn('theme_preset_dark = "dracula"', updated_cfg)
+
+            app_data = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+            self.assertEqual(app_data["theme"], "system")
+            self.assertIn("lab-design-tokens", app_data["enabledCssSnippets"])
+
+            css_txt = (vault / ".obsidian" / "snippets" / "lab-design-tokens.css").read_text(encoding="utf-8")
+            self.assertIn("body.theme-light, .theme-light {", css_txt)
+            self.assertIn("body.theme-dark, .theme-dark {", css_txt)
+            self.assertNotIn("body, body.theme-light, body.theme-dark", css_txt)
+
+    def test_set_theme_cli_mode_system_and_negative_edge_cases(self):
+        from lab_core.themes import set_theme
+
+        themes_script = _root_dir / "08 Zespół AI" / "Skrypty" / "lab_core" / "themes.py"
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+            (vault / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (vault / ".obsidian" / "appearance.json").write_text(
+                json.dumps({"theme": "moonstone", "enabledCssSnippets": []}),
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [sys.executable, str(themes_script), "--mode", "system", "--vault-root", str(vault)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('theme_mode = "system"', (vault / "lab.config.toml").read_text(encoding="utf-8"))
+            app_data = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+            self.assertEqual(app_data["theme"], "system")
+
+            # Test negatywny i brzegowy: nieznany tryb oraz brak argumentów
+            self.assertEqual(set_theme("tokyonight", vault_root=vault, mode="invalid_mode"), 1)
+            self.assertEqual(set_theme(None, vault_root=vault, mode=None), 1)
+            self.assertIn('theme_mode = "system"', (vault / "lab.config.toml").read_text(encoding="utf-8"))
+
+    def test_set_theme_preserves_system_mode_without_flag_and_configurator_pair(self):
+        from lab_core.themes import build_visual_configurator, set_theme
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+            (vault / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (vault / ".obsidian" / "appearance.json").write_text(
+                json.dumps({"theme": "obsidian", "enabledCssSnippets": []}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(set_theme(None, vault_root=vault, mode="system"), 0)
+            self.assertEqual(set_theme("terracotta-light", vault_root=vault), 0)
+            self.assertEqual(set_theme("oceanic-dark", vault_root=vault), 0)
+
+            updated_cfg = (vault / "lab.config.toml").read_text(encoding="utf-8")
+            self.assertIn('theme_mode = "system"', updated_cfg)
+            self.assertIn('theme_preset_light = "terracotta-light"', updated_cfg)
+            self.assertIn('theme_preset_dark = "oceanic-dark"', updated_cfg)
+
+            app_data = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+            self.assertEqual(app_data["theme"], "system")
+
+            out_html = build_visual_configurator(vault_root=vault)
+            html_txt = out_html.read_text(encoding="utf-8")
+            self.assertIn("let themeMode =", html_txt)
+            self.assertIn("let activeLightKey =", html_txt)
+            self.assertIn("let activeDarkKey =", html_txt)
+            self.assertIn('"terracotta-light"', html_txt)
+            self.assertIn('"oceanic-dark"', html_txt)
+
+            self.assertEqual(set_theme("tokyonight", vault_root=vault, mode="dark"), 0)
+            static_cfg = (vault / "lab.config.toml").read_text(encoding="utf-8")
+            self.assertIn('theme_mode = "dark"', static_cfg)
+            static_app = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+            self.assertEqual(static_app["theme"], "obsidian")
+
+    def test_editorial_expressive_presets_and_wcag_aa_contrast(self):
+        from lab_core.themes import THEME_PRESETS, wcag_contrast_ratio
+
+        new_presets = (
+            "terracotta-light",
+            "terracotta-dark",
+            "swiss-light",
+            "swiss-dark",
+            "oceanic-light",
+            "oceanic-dark",
+            "bauhaus-light",
+            "bauhaus-dark",
+        )
+        self.assertGreaterEqual(len(THEME_PRESETS), 26)
+        for key in new_presets:
+            self.assertIn(key, THEME_PRESETS, f"Brak presetu: {key}")
+            preset = THEME_PRESETS[key]
+            self.assertIn("accent_secondary", preset)
+            for status_key in ("status_success", "status_warning", "status_error", "status_info"):
+                self.assertIn(status_key, preset)
+
+            ratio_canvas = wcag_contrast_ratio(preset["text_primary"], preset["canvas"])
+            ratio_surface1 = wcag_contrast_ratio(preset["text_primary"], preset["surface1"])
+            self.assertGreaterEqual(
+                ratio_canvas,
+                4.5,
+                f"Preset {key}: zbyt niski kontrast text_primary vs canvas ({ratio_canvas:.2f})",
+            )
+            self.assertGreaterEqual(
+                ratio_surface1,
+                4.5,
+                f"Preset {key}: zbyt niski kontrast text_primary vs surface1 ({ratio_surface1:.2f})",
+            )
+
+    def test_extended_accent_and_status_tokens_emission_in_css(self):
+        from lab_core.themes import generate_design_tokens_css, set_theme
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+            (vault / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (vault / ".obsidian" / "appearance.json").write_text(
+                json.dumps({"theme": "system", "enabledCssSnippets": []}),
+                encoding="utf-8",
+            )
+
+            # Nowy preset z jawnymi tokenami
+            self.assertEqual(set_theme("terracotta-light", vault_root=vault, mode="light"), 0)
+            css_new = (vault / ".obsidian" / "snippets" / "lab-design-tokens.css").read_text(encoding="utf-8")
+            for token in (
+                "--lab-accent-secondary: #2f6f62",
+                "--lab-status-success:",
+                "--lab-status-warning:",
+                "--lab-status-error:",
+                "--lab-status-info:",
+            ):
+                self.assertIn(token, css_new)
+
+            # Stary preset bez jawnych status_* i accent_secondary -> bezpieczne wartości domyślne
+            self.assertEqual(set_theme("tokyonight", vault_root=vault, mode="dark"), 0)
+            cfg_obj = ConfigManager(config_path=vault / "lab.config.toml", vault_root=vault)
+            css_legacy = generate_design_tokens_css(cfg_obj)
+            for token in (
+                "--lab-accent-secondary:",
+                "--lab-status-success:",
+                "--lab-status-warning:",
+                "--lab-status-error:",
+                "--lab-status-info:",
+            ):
+                self.assertIn(token, css_legacy)
+
+            # Callouty w @media print nie używają zahardkodowanych kolorów #fffbeb / #d97706 / #fef2f2 / #dc2626
+            for hard_hex in ("#fffbeb", "#d97706", "#fef2f2", "#dc2626"):
+                self.assertNotIn(hard_hex, css_legacy)
+
+    def test_wcag_contrast_ratio_negative_cases(self):
+        from lab_core.themes import wcag_contrast_ratio
+
+        low_contrast = wcag_contrast_ratio("#808080", "#8c8c8c")
+        self.assertLess(low_contrast, 4.5)
+
+        for bad_hex in ("invalid", "#12", "#zzzzzz", ""):
+            with self.assertRaises(ValueError):
+                wcag_contrast_ratio(bad_hex, "#ffffff")
 
 
 if __name__ == "__main__":

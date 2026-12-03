@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from lab_core.config import ConfigError
-from lab_core.constants import IGNORED_DIRS
+from lab_core.constants import CANONICAL_ROLE_KEYS, IGNORED_DIRS
 from lab_core.markdown import normalize_nfc, parse_frontmatter
 from lab_core.quality.context import QualityContext, QualityInspector
 from lab_core.skills import (
@@ -145,6 +145,20 @@ class SkillsInspector(QualityInspector):
                         f"Dozwolone: {', '.join(sorted(VALID_SKILL_MODES))}."
                     ),
                 )
+
+            for role_key in skill_cfg.skills_map:
+                if role_key not in CANONICAL_ROLE_KEYS:
+                    ctx.stats["skill_consistency_errors"] += 1
+                    ctx.add_finding(
+                        level="error",
+                        category="skills",
+                        path=rel_source,
+                        room=projects_room.id,
+                        message=(
+                            f"Projekt '{proj_dir.name}' używa niekanonicznego klucza roli '{role_key}' w 'skills_map'. "
+                            f"Dozwolone role: {', '.join(CANONICAL_ROLE_KEYS)}."
+                        ),
+                    )
 
             if skill_cfg.skill_mode != "custom":
                 continue

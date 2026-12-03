@@ -39,9 +39,43 @@ from check_quality import QualityChecker
 from rollover_agenda import AgendaRollover
 from projects import ProjectManager
 from lab_core.skills import discover_skills, read_project_skill_config
+from lab_core.subagents import evaluate_skills_report
 
 IGNORED_INBOX_FILES = {".DS_Store", "desktop.ini", "Thumbs.db"}
 COORDINATOR_ROLE_PREFIX = "Koordynator"
+
+
+def _collect_skills_eval_alert(vault_root: Path) -> List[Dict[str, Any]]:
+    """Zwraca alerty ewaluacji skilli (Gate 5) dla skilli spoza 'none' z N >= 5."""
+    try:
+        report = evaluate_skills_report(vault_root=vault_root)
+    except Exception:
+        return []
+
+    skills = report.get("skills") or []
+    none_pass_rate: Optional[float] = None
+    for item in skills:
+        if item.get("skill_used") == "none":
+            none_pass_rate = item.get("pass_rate")
+            break
+
+    alerts: List[Dict[str, Any]] = []
+    for item in skills:
+        skill_name = item.get("skill_used")
+        total = int(item.get("N", 0) or 0)
+        status = item.get("status", "")
+        if not skill_name or skill_name == "none":
+            continue
+        if total < 5 or status == "za mało danych":
+            continue
+        alerts.append({
+            "skill": skill_name,
+            "total": total,
+            "pass_rate": item.get("pass_rate"),
+            "none_pass_rate": none_pass_rate,
+            "status": status,
+        })
+    return alerts
 
 
 class SessionBootstrap:
@@ -119,6 +153,7 @@ class SessionBootstrap:
                 "inbox_items": [],
                 "projects_summary": {"active_count": 0, "active_list": [], "active_details": [], "total_count": 0},
                 "available_skills": [],
+                "skills_eval_alert": [],
                 "telemetry_statusline": telemetry_statusline,
                 "ticket": {
                     "component": "config",
@@ -202,6 +237,9 @@ class SessionBootstrap:
         except Exception:
             available_skills = []
 
+        # 3c. Czujnik Gate 5: ewaluacja skilli (read-only, N >= 5)
+        skills_eval_alert = _collect_skills_eval_alert(self.vault_root)
+
         # 4. Inspekcja jakościowa
         try:
             cfg_p = getattr(self.config, "config_path", None)
@@ -252,6 +290,7 @@ class SessionBootstrap:
             "unprocessed_thought_blocks": unprocessed_thought_blocks,
             "projects_summary": projects_summary,
             "available_skills": available_skills,
+            "skills_eval_alert": skills_eval_alert,
             "ticket": ticket,
         }
 
@@ -286,6 +325,14 @@ def format_text_output(data: Dict[str, Any]) -> str:
 
     avail_skills = data.get("available_skills", [])
     lines.append(f"  - Półka skilli:       {len(avail_skills)} dostępnych")
+
+    skills_eval_alert = data.get("skills_eval_alert") or []
+    if skills_eval_alert:
+        summary_parts = [
+            f"{item.get('skill')} (N={item.get('total')}, {item.get('status')})"
+            for item in skills_eval_alert
+        ]
+        lines.append(f"  - Ewaluacja skilli:   🔔 {', '.join(summary_parts)}")
 
     contract = data.get("coordinator_contract")
     if contract:

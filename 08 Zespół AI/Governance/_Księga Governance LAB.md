@@ -5,7 +5,7 @@ project_id: PR-017
 title: "Konstytucja LAB – Kanoniczny Dokument Ustrojowy Środowiska"
 version: "3.0.0"
 created: 2026-11-12
-updated: 2026-11-12
+updated: 2026-12-01
 author: "Maks (Szef Sztabu Wykonawczego i Główny Inżynier)"
 contributors:
   - "Adam (Koordynator Zespołu AI)"
@@ -116,7 +116,7 @@ Struktura LAB opiera się na 8 funkcjonalnych Pokojach Rdzenia. Rola i polityka 
 | Kod | Rola Rdzenia (Core Role) | Domyślna Ścieżka Fizyczna | Polityka Operacyjna | Przeznaczenie i Rygor |
 | :---: | :--- | :--- | :--- | :--- |
 | `01` | `ingestion` | `01 Skrzynka/` | `drain-to-zero` | Tymczasowy bufor wlotowy. Drenowany deterministycznie do zera. Zakaz stałego składowania plików. |
-| `02` | `daily-workbench` | `02 Warsztat/` | `daily-journal-wip` | Prowadzenie bieżącego dnia (`YYYY-MM-DD – Agenda Robocza.md`), Kokpit (`Dashboard LAB.md`), checklisty zadań bieżących oraz płaskie notatki tymczasowe (`TMP - <tytuł>.md`). |
+| `02` | `daily-workbench` | `02 Warsztat/` | `daily-journal-wip` | Prowadzenie bieżącego dnia (`YYYY-MM-DD – Agenda Robocza.md`), checklisty zadań bieżących oraz płaskie notatki tymczasowe (`TMP - <tytuł>.md`). |
 | `03` | `active-projects` | `03 Projekty/` | `bounded-initiatives` | Ograniczone w czasie inicjatywy celowe (`PR-xxx`). Każdy projekt posiada Kapsułę Produktu (`Produkt/`). |
 | `04` | `lifecycle-routines` | `04 Operacje/` | `continuous-responsibilities` | Ciągłe obszary odpowiedzialności (`OP-xxx`: dom, finanse, zdrowie, administracja, infrastruktura). |
 | `05` | `atomic-synthesis-and-research` | `05 Baza Wiedzy/` | `evergreen-and-research` | Synteza wiedzy trwałej (notatki atomowe), badania domenowe (`RS-xxx` w `Badania/`), inkubacja (`Inkubator/`) i refleksje człowieka (`Refleksje/`). |
@@ -126,11 +126,10 @@ Struktura LAB opiera się na 8 funkcjonalnych Pokojach Rdzenia. Rola i polityka 
 
 ---
 
-### 2. Reguła 3 Plików Zarządczych i Zakaz Sztucznej Symetrii
-W celu zachowania przejrzystości (Filar KISS) w całym skarbcu obowiązuje żelazna zasada obecności dokładnie **trzech plików zarządczych**:
-1. `02 Warsztat/Dashboard LAB.md` – główny kokpit operacyjny Warsztatu,
-2. `03 Projekty/_Spis Projektów.md` – rejestr i transkluzja portfela projektów,
-3. `04 Operacje/_Spis Operacji.md` – rejestr i status stałych odpowiedzialności operacyjnych.
+### 2. Reguła Plików Zarządczych i Zakaz Sztucznej Symetrii
+W celu zachowania przejrzystości (Filar KISS) w całym skarbcu obowiązuje zasada ograniczenia plików zarządczych do **aktywnej Agendy Roboczej dnia** (`02 Warsztat/YYYY-MM-DD – Agenda Robocza.md`) oraz **dwóch spisów portfela**:
+1. `03 Projekty/_Spis Projektów.md` – rejestr i transkluzja portfela projektów,
+2. `04 Operacje/_Spis Operacji.md` – rejestr i status stałych odpowiedzialności operacyjnych.
 
 Tworzenie dodatkowych plików indeksujących typu `_Spis *.md` lub `README.md` w pozostałych pokojach (np. w `01 Skrzynka/`, `05 Baza Wiedzy/`, `06 Zasoby/`) stanowi naruszenie standardu KISS i jest flagowane jako błąd przez inspektory jakościowe silnika [Egzekucja: `lab_core.quality.inspectors.management`, `readmes`].
 
@@ -254,6 +253,23 @@ W celu zagwarantowania czystości ról i eliminacji degradacji uwagi modelu usta
 
 ---
 
+### 5. Cykl Życia i 3-Fazowa Promocja Skilli (wzorzec `yc-software/qm`)
+Wprowadzanie i utrzymanie skilli w `08 Zespół AI/Skille/` podlega rygorowi 3-fazowej promocji opartej na twardych danych pomiarowych (`draft / scoped → trial → global`):
+
+1. **Faza 1 — `draft / scoped`:**
+   - **Wejście:** powtarzający się `FAIL` w `lab_master.db` lub zidentyfikowana potrzeba projektowa (`custom` / `skills_map`).
+   - **Zakres:** przypisany wyłącznie do konkretnego projektu lub roli.
+   - **Wyjście do Fazy 2:** pozytywna walidacja `SkillsInspector` (`PASS` w `check_quality.py`) oraz co najmniej `1` zarejestrowane wywołanie `skill_used` w `subagent_dispatches`.
+2. **Faza 2 — `trial` (pomiar od kohorty post-Gate 1):**
+   - **Wejście:** aktywne użycie poprzez `skills_map` projektu lub jawny parametr `--skill`.
+   - **Warunek promocji:** `N >= 5` wywołań `skill_used` (powiązanych po `session_id` z `Quality Gate: PASS/FAIL`), wyższy odsetek `PASS` (`% PASS`) niż w kohorcie bazowej `--skill none` bez regresji budżetu tokenów.
+   - **Wyjątek małej próbki i wycofanie:** przy niewystarczającej próbie (`N < 5` — za mało danych) skill pozostaje w `scoped`. W razie pogorszenia wyników lub regresji tokenowej bez poprawy `PASS` następuje wycofanie albo archiwizacja skilla.
+3. **Faza 3 — `global`:**
+   - **Wejście:** spełnienie kryteriów fazy `trial` oraz potwierdzona wartość wieloprojektowa (więcej niż `1` projekt lub domena).
+   - **Ograniczenie zakresu:** skille jednorazowe dla pojedynczego produktu (jak `ui-*` w `PR-021`) nie trafiają na stałą półkę globalną i pozostają w zakresie projektowym (`scoped`).
+
+---
+
 ## Rozdział III: Uniwersalny Kanon Metodyki SAT i Standard Danych
 
 ### 1. Uniwersalna Metodyka SAT we Wszystkich 8 Pokojach
@@ -356,11 +372,10 @@ Notatki w pokoju Zasobów dokumentują zewnętrzne źródła wiedzy i podlegają
 
 ### 2. Prowadzenie Warsztatu i Rytm Dnia
 1. **Jedyny Żywy Nośnik Dnia:** `02 Warsztat/YYYY-MM-DD – Agenda Robocza.md` to centralny dokument operacyjny bieżącego dnia. Na koniec dnia podlega archiwizacji i rolowaniu przez `rollover_agenda.py`.
-2. **Kokpit Warsztatu:** `02 Warsztat/Dashboard LAB.md` stanowi syntetyczny punkt wejścia prezentujący stan skarbca.
-3. **Higiena Okna Kontekstowego:**
+2. **Higiena Okna Kontekstowego:**
    - Telemetria tokenów raportowana jest maszynowo w stopce kluczowych wypowiedzi Adama w oparciu o moduł telemetrii [Egzekucja: `lab_core.telemetry`].
    - Zbliżenie się do progu 200k tokenów nakłada obowiązek zamknięcia sesji procedurą `/checkpoint` w celu ochrony przed degradacją uwagi modelu (*Context Rot*).
-4. **Tymczasowe Notatki Robocze (`temporary`):**
+3. **Tymczasowe Notatki Robocze (`temporary`):**
    - Notatki tymczasowe, które nie należą do żadnego projektu (`03 Projekty/`), operacji (`04 Operacje/`) ani programu badawczego (`05 Baza Wiedzy/Badania/`) i nie są przeznaczone do długoterminowego przechowywania w Bazie Wiedzy ani w Zasobach, umieszcza się bezpośrednio w głównym katalogu `02 Warsztat/` (płaska struktura, zakaz tworzenia podkatalogów).
    - Obowiązująca konwencja nazewnicza i metadane: plik `TMP - <tytuł>.md` z polami frontmattera YAML `type: workbench-note` oraz `status: wip`.
    - Przeznaczenie: bufor lekturowy dla Właściciela Systemu do późniejszej decyzji o dyspozycji (usunięcie, przeniesienie do projektu/operacji albo destylacja do `05 Baza Wiedzy/`).

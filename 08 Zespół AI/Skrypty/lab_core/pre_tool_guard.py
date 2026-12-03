@@ -20,7 +20,7 @@ Architektura:
      - read_file / view_file: Ścisła biała lista ścieżek (Zero Code Reading in Main:
        bezwzględna blokada plików .py, katalogów tests/*, konfiguracji i baz danych; dozwolone wyłącznie
        Agenda Robocza, Dzienniki Sesji, notatki Warsztatu, pliki zarządcze projektów/operacji
-       (progress-report.md, PLAN.md, README.md, STATUS.md) oraz pliki sesji/brain/tmp) oraz twardy licznik
+       (progress-report.md, README.md oraz karty PR-*.md, OP-*.md) oraz pliki sesji/brain/tmp) oraz twardy licznik
        w czasie rzeczywistym ograniczający serie odczytów w sesji głównej do max 2 przed delegacją (Stop & Ask).
      - write_file / edit_file: Dopuszczone tylko pliki Agendy, Dashboardu i sesji (brain/tmp).
        Wszystkie pliki produkcyjne (kod, baza wiedzy, projekty, operacje, zasoby) są bezwzględnie blokowane.
@@ -176,14 +176,14 @@ DENY_REASON_READ_CODE = (
 ALLOWED_MANAGEMENT_FILES = frozenset({
     "progress-report.md",
     "progress_report.md",
-    "plan.md",
     "readme.md",
-    "status.md",
 })
+
+PROJECT_OR_OPERATION_CARD_RE = re.compile(r"^(?:pr|op)-\d+.*\.md$", re.IGNORECASE)
 
 DENY_REASON_READ_WHITELIST = (
     "BLOKADA REGUŁY 8: Koordynator może czytać wyłącznie pliki Agendy Roboczej, Dzienników Sesji, "
-    "Warsztatu oraz pliki zarządcze projektów/operacji (progress-report.md, PLAN.md, README.md, STATUS.md). "
+    "Warsztatu oraz pliki zarządcze projektów/operacji (progress-report.md, README.md, karty PR-*.md, OP-*.md). "
     "Zdeleguj zwiad do właściwego subagenta (Maks/Klara/Edyta)."
 )
 
@@ -277,12 +277,6 @@ def is_allowed_coordinator_write(raw_path: str, vault_root: Path) -> bool:
 
     # 2. Agenda Robocza w Warsztacie
     if ("Agenda Robocza" in p.name or "Agenda_Robocza" in p.name) and (
-        "02 Warsztat" in parts or "Warsztat" in parts or p.parent.name.endswith("Warsztat")
-    ):
-        return True
-
-    # 3. Dashboard w Warsztacie (niezależnie od nazwy instancji)
-    if (p.name in ("Dashboard LAB.md", "Dashboard_LAB.md") or (p.name.startswith("Dashboard ") and p.suffix.lower() == ".md")) and (
         "02 Warsztat" in parts or "Warsztat" in parts or p.parent.name.endswith("Warsztat")
     ):
         return True
@@ -389,8 +383,8 @@ def is_allowed_coordinator_read(raw_path: str, vault_root: Path) -> Tuple[bool, 
     if "02 Warsztat" in parts or "Warsztat" in parts or p.parent.name.endswith("Warsztat"):
         return True, None
 
-    # 7. Pliki zarządcze i statusowe w Pokoju Projektów (03) oraz Operacji (04)
-    if p.name.lower() in ALLOWED_MANAGEMENT_FILES:
+    # 7. Pliki zarządcze, statusowe oraz karty projektów/operacji w Pokoju Projektów (03) oraz Operacji (04)
+    if p.name.lower() in ALLOWED_MANAGEMENT_FILES or PROJECT_OR_OPERATION_CARD_RE.match(p.name):
         if is_in_projects_or_operations(p, root):
             return True, None
 

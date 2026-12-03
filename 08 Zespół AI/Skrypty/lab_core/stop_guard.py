@@ -57,6 +57,7 @@ from lab_core.telemetry import (
     format_tokens,
     resolve_session_token_budget,
 )
+from lab_core.compliance import resolve_session_id
 from lab_core.pre_tool_guard import is_subagent_session
 
 LOG_FILE_PATH = Path("/tmp/lab_stop_guard_error.log")
@@ -279,13 +280,14 @@ _CHECKPOINT_TEXT_RE = re.compile(
 )
 _CHECKPOINT_TOOL_RE = re.compile(r"checkpoint|Dzienniki\s+Sesji", re.IGNORECASE)
 _GATE_MAKS_CODE_RE = re.compile(
-    r"subagent_gate(?:\.py)?\b(?=.*--agent\s+[\"']?(?:maks|engineer)[\"']?)(?=.*--task-type\s+[\"']?code[\"']?)",
+    r"(?:subagent_gate(?:\.py)?|lab_core\.subagents)\b(?=.*--agent\s+[\"']?(?:maks|engineer)[\"']?)(?=.*--task-type\s+[\"']?code[\"']?)",
     re.IGNORECASE | re.DOTALL,
 )
 _GATE_ADA_AUDIT_RE = re.compile(
-    r"subagent_gate(?:\.py)?\b(?=.*--agent\s+[\"']?(?:ada|governance_qa)[\"']?)(?=.*--task-type\s+[\"']?audit[\"']?)",
+    r"(?:subagent_gate(?:\.py)?|lab_core\.subagents)\b(?=.*--agent\s+[\"']?(?:ada|governance_qa)[\"']?)(?=.*--task-type\s+[\"']?audit[\"']?)",
     re.IGNORECASE | re.DOTALL,
 )
+_SYSTEM_SENDER_RE = re.compile(r"\bsender=(\S+)")
 
 
 def _nfc_lower(text: str) -> str:
@@ -375,11 +377,10 @@ def _transcript_has_unverified_maks_code(transcript_path: Optional[str]) -> bool
     return pending
 
 
-def has_unverified_maks_code(
+def _resolve_db_and_logs(
     vault_root: Optional[Path] = None,
-    transcript_path: Optional[str] = None,
-) -> bool:
-    """Sprawdza, czy w bieżącej sesji/dniu jest Maks/code (ACCEPTED) bez późniejszego Ada/audit (ACCEPTED)."""
+) -> Tuple[Optional[Path], Optional[Path], Optional[Path], str, str]:
+    """Rozwiązuje vault_root, ścieżkę lab_master.db, katalog Dzienniki Sesji oraz nazwy Maksa i Ady."""
     resolved_root: Optional[Path] = vault_root
     if resolved_root is None:
         try:
@@ -388,11 +389,12 @@ def has_unverified_maks_code(
         except Exception:
             resolved_root = None
 
+    db_path: Optional[Path] = None
+    logs_dir: Optional[Path] = None
+    maks_name = "maks"
+    ada_name = "ada"
+
     if resolved_root is not None:
-        db_path: Optional[Path] = None
-        logs_dir: Optional[Path] = None
-        maks_name = "maks"
-        ada_name = "ada"
         try:
             from lab_core.config import ConfigManager
             cfg = ConfigManager(vault_root=resolved_root)
@@ -405,58 +407,152 @@ def has_unverified_maks_code(
             if cand_db.is_file():
                 db_path = cand_db
 
-        if db_path is not None and db_path.is_file():
-            threshold_ts = datetime.now(timezone.utc).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            ).timestamp()
-            if logs_dir is not None and logs_dir.is_dir():
-                mtimes: List[float] = []
+    return resolved_root, db_path, logs_dir, maks_name, ada_name
+
+
+def find_unregistered_turn_subagents(
+    transcript_path: Optional[str],
+    vault_root: Optional[Path] = None,
+) -> List[str]:
+    """Zwraca listę subagent_id z SYSTEM_MESSAGE w bieżącej turze, które nie mają wpisu w subagent_dispatches."""
+    steps = _load_transcript_steps(transcript_path)
+    if not steps:
+        return []
+
+    last_user_idx = -1
+    for i in range(len(steps) - 1, -1, -1):
+        st = steps[i]
+        if st.get("source") == "USER_EXPLICIT" or st.get("type") == "USER_INPUT":
+            last_user_idx = i
+            break
+
+    turn_steps = steps[last_user_idx + 1 :] if last_user_idx != -1 else steps
+    turn_subagent_ids: List[str] = []
+    seen: set[str] = set()
+    for st in turn_steps:
+        if st.get("source") != "SYSTEM" or str(st.get("type", "")).upper() != "SYSTEM_MESSAGE":
+            continue
+        content = str(st.get("content") or "")
+        m = _SYSTEM_SENDER_RE.search(content)
+        if not m:
+            continue
+        sid = m.group(1).strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            continue
+        sid_low = sid.lower()
+        if sid_low == "system" or sid_low.startswith("parent"):
+            continue
+        if sid not in seen:
+            seen.add(sid)
+            turn_subagent_ids.append(sid)
+
+    if not turn_subagent_ids:
+        return []
+
+    resolved_root, db_path, _, _, _ = _resolve_db_and_logs(vault_root)
+    if db_path is None or not db_path.is_file():
+        return turn_subagent_ids if resolved_root is not None else []
+
+    try:
+        from lab_core.schema import open_master_db_readonly
+
+        conn = open_master_db_readonly(db_path)
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='subagent_dispatches';"
+            ).fetchone()
+            if not tbl:
+                return turn_subagent_ids
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(subagent_dispatches)").fetchall()}
+            if "subagent_id" not in cols:
+                return turn_subagent_ids
+            rows = conn.execute(
+                "SELECT DISTINCT subagent_id FROM subagent_dispatches "
+                "WHERE subagent_id IS NOT NULL AND subagent_id != '';"
+            ).fetchall()
+            registered = {str(r[0]).strip() for r in rows if r[0]}
+            return [sid for sid in turn_subagent_ids if sid not in registered]
+        finally:
+            conn.close()
+    except Exception as e:
+        _log_error(f"Błąd sprawdzania niezarejestrowanych subagentów w stop_guard: {e}")
+        return []
+
+
+def has_unverified_maks_code(
+    vault_root: Optional[Path] = None,
+    transcript_path: Optional[str] = None,
+) -> bool:
+    """Sprawdza, czy w bieżącej sesji/dniu jest Maks/code (ACCEPTED) bez późniejszego Ada/audit (ACCEPTED)."""
+    resolved_root, db_path, logs_dir, maks_name, ada_name = _resolve_db_and_logs(vault_root)
+    current_session_id = resolve_session_id(Path(transcript_path) if transcript_path else None)
+
+    if resolved_root is not None and db_path is not None and db_path.is_file():
+        threshold_ts = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp()
+        if logs_dir is not None and logs_dir.is_dir():
+            mtimes: List[float] = []
+            try:
                 for p in logs_dir.rglob("*.md"):
                     if not p.name.startswith("."):
                         try:
                             mtimes.append(p.stat().st_mtime)
                         except OSError:
                             pass
-                if mtimes:
-                    threshold_ts = max(mtimes)
+            except OSError:
+                pass
+            if mtimes:
+                threshold_ts = max(mtimes)
 
+        try:
+            from lab_core.schema import open_master_db_readonly
+
+            conn = open_master_db_readonly(db_path)
             try:
-                conn = sqlite3.connect(str(db_path))
-                conn.row_factory = sqlite3.Row
-                try:
-                    tbl = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='subagent_dispatches';"
-                    ).fetchone()
-                    if tbl:
-                        rows = conn.execute(
-                            "SELECT id, agent_name, task_type, dispatch_time "
-                            "FROM subagent_dispatches WHERE status = 'accepted' ORDER BY id ASC;"
-                        ).fetchall()
-                        session_rows: List[Tuple[float, int, str, str]] = []
-                        for row in rows:
-                            ts_val = _parse_iso_ts(str(row["dispatch_time"] or ""))
-                            if ts_val is not None and ts_val >= threshold_ts:
-                                session_rows.append((
-                                    ts_val,
-                                    int(row["id"]),
-                                    _nfc_lower(str(row["agent_name"] or "")),
-                                    str(row["task_type"] or "").strip().lower(),
-                                ))
-                        session_rows.sort(key=lambda item: (item[0], item[1]))
-                        pending = False
-                        saw_maks_code = False
-                        for _, _, agent, task_type in session_rows:
-                            if agent == maks_name and task_type == "code":
-                                pending = True
-                                saw_maks_code = True
-                            elif agent == ada_name and task_type == "audit":
-                                pending = False
-                        if saw_maks_code:
-                            return pending
-                finally:
-                    conn.close()
-            except Exception as e:
-                _log_error(f"Błąd odczytu subagent_dispatches w stop_guard: {e}")
+                tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='subagent_dispatches';"
+                ).fetchone()
+                if tbl:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(subagent_dispatches)").fetchall()}
+                    has_session_col = "session_id" in cols
+                    sess_select = ", session_id" if has_session_col else ""
+                    rows = conn.execute(
+                        f"SELECT id, agent_name, task_type, dispatch_time{sess_select} "
+                        "FROM subagent_dispatches WHERE status = 'accepted' ORDER BY id ASC;"
+                    ).fetchall()
+                    session_rows: List[Tuple[float, int, str, str]] = []
+                    for row in rows:
+                        ts_val = _parse_iso_ts(str(row["dispatch_time"] or ""))
+                        row_sid = str(row["session_id"] or "").strip() if has_session_col else ""
+                        if current_session_id and has_session_col and row_sid:
+                            if row_sid != current_session_id:
+                                continue
+                            in_session = True
+                        else:
+                            in_session = ts_val is not None and ts_val >= threshold_ts
+                        if in_session:
+                            session_rows.append((
+                                ts_val if ts_val is not None else 0.0,
+                                int(row["id"]),
+                                _nfc_lower(str(row["agent_name"] or "")),
+                                str(row["task_type"] or "").strip().lower(),
+                            ))
+                    session_rows.sort(key=lambda item: (item[0], item[1]))
+                    pending = False
+                    saw_maks_code = False
+                    for _, _, agent, task_type in session_rows:
+                        if agent == maks_name and task_type == "code":
+                            pending = True
+                            saw_maks_code = True
+                        elif agent == ada_name and task_type == "audit":
+                            pending = False
+                    if saw_maks_code:
+                        return pending
+            finally:
+                conn.close()
+        except Exception as e:
+            _log_error(f"Błąd odczytu subagent_dispatches w stop_guard: {e}")
 
     return _transcript_has_unverified_maks_code(transcript_path)
 
@@ -495,9 +591,20 @@ def evaluate_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     # 5. Analiza zdarzeń tury Koordynatora
     content, invoke_count, tool_calls_count = inspect_turn_events(transcript_path)
 
-    # Jeśli brak treści odpowiedzi lub wywołano subagenta, nie blokujemy
+    # Jeśli brak treści odpowiedzi, nie blokujemy
     if not content.strip():
         return {"decision": "allow"}
+
+    # 5b. Wektor E: Niezarejestrowane odpowiedzi subagentów w bieżącej turze (niezależnie od invoke_count)
+    unregistered_subagents = find_unregistered_turn_subagents(transcript_path, vault_root=v_root)
+    if unregistered_subagents:
+        ids_str = ", ".join(unregistered_subagents[:5])
+        reason = (
+            f"LAB GOVERNANCE GUARD (Reguła 8 - Stop Hook): Wykryto odpowiedź subagenta w bieżącej turze "
+            f"({ids_str}) bez wpisu w rejestrze `subagent_dispatches` (`lab_master.db`). "
+            "Zarejestruj destylat przez `PYTHONPATH=\"08 Zespół AI/Skrypty\" python3 -m lab_core.subagents --auto-bind ...`."
+        )
+        return {"decision": "continue", "reason": reason}
 
     # 6. Wektor A: Phantom Delegation (deklaracja delegacji bez wywołania invoke_subagent)
     if invoke_count == 0 and has_phantom_delegation(content):

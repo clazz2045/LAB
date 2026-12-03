@@ -628,6 +628,52 @@ class TestPdfExportStyle(unittest.TestCase):
                 server.server_close()
                 t.join(timeout=2)
 
+    def test_nested_emphasis_in_tables_lists_paragraphs_and_links(self):
+        """Weryfikuje zagnieżdżone formatowanie **bold** i *italic* w tabelach, listach, akapitach i linkach."""
+        md_sample = (
+            "| Protokół | Opis |\n"
+            "| :--- | :--- |\n"
+            "| **MCP (*Model Context Protocol*)** | Rozszerzenie ***Skills over MCP***. |\n"
+            "| **A2A (*Agent2Agent*)** | Warstwa **East–West** z **`AgentCards`**. |\n\n"
+            "- **McKinsey (*State of AI / Agentic Organization*):** opis wdrożeń.\n"
+            "- **Skala wdrożeń i postrzeganie roli (MIT SMR & BCG, *The Emerging Agentic Enterprise*):** "
+            "**35%** badanych organizacji już wdraża rozwiązania agentowe, a kolejne **44%** planuje wdrożenie; "
+            "**76%** menedżerów traktuje agenty jako współpracowników (*teammates*).\n\n"
+            "Zobacz [**A (*B*)**](https://example.com) oraz **bold *italic*** i ***italic* and bold**.\n"
+        )
+        html_output = self.export_pdf.markdown_to_html(md_sample, {}, include_meta_card=False)
+
+        self.assertIn("<td><strong>MCP (<em>Model Context Protocol</em>)</strong></td>", html_output)
+        self.assertIn("<td><strong>A2A (<em>Agent2Agent</em>)</strong></td>", html_output)
+        self.assertIn(
+            "<li><strong>McKinsey (<em>State of AI / Agentic Organization</em>):</strong> opis wdrożeń.</li>",
+            html_output,
+        )
+        self.assertIn(
+            "<li><strong>Skala wdrożeń i postrzeganie roli (MIT SMR &amp; BCG, "
+            "<em>The Emerging Agentic Enterprise</em>):</strong> <strong>35%</strong> "
+            "badanych organizacji już wdraża rozwiązania agentowe, a kolejne <strong>44%</strong> "
+            "planuje wdrożenie; <strong>76%</strong> menedżerów traktuje agenty jako współpracowników "
+            "(<em>teammates</em>).</li>",
+            html_output,
+        )
+        self.assertIn(
+            '<a href="https://example.com"><strong>A (<em>B</em>)</strong></a>',
+            html_output,
+        )
+        self.assertIn("<strong>bold <em>italic</em></strong>", html_output)
+        self.assertIn("<strong><em>italic</em> and bold</strong>", html_output)
+        self.assertIn("<em><strong>Skills over MCP</strong></em>", html_output)
+        self.assertIn("<strong><code>AgentCards</code></strong>", html_output)
+        self.assertNotIn("*", html_output)
+
+    def test_emphasis_edge_and_negative_cases(self):
+        """Weryfikuje przypadki brzegowe i negatywne dla _apply_emphasis (spacje, niedomknięte znaki, pusty tekst)."""
+        self.assertEqual(self.export_pdf._apply_emphasis(""), "")
+        self.assertEqual(self.export_pdf._apply_emphasis("2 * 3 = 6"), "2 * 3 = 6")
+        self.assertEqual(self.export_pdf._apply_emphasis("*niezamkniete"), "*niezamkniete")
+        self.assertEqual(self.export_pdf._apply_emphasis("**niezamkniete"), "**niezamkniete")
+
 
 if __name__ == "__main__":
     unittest.main()

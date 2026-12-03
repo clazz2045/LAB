@@ -183,10 +183,16 @@ class TestProjectsAndBootstrapSkills(unittest.TestCase):
             _build_minimal_vault(root)
             mgr = ProjectManager(root)
 
-            # Domyślnie: internal + standard
+            # Domyślnie: internal + standard (w karcie PR-*.md, bez PLAN.md)
             p1 = mgr.create_project("Projekt Wewnętrzny")
             plan1 = p1.folder_path / "PLAN.md"
-            self.assertTrue(plan1.is_file())
+            self.assertFalse(plan1.exists())
+            self.assertTrue(p1.card_path.is_file())
+            card1_text = p1.card_path.read_text(encoding="utf-8")
+            self.assertNotIn("[[PLAN.md]]", card1_text)
+            self.assertIn("project_type: internal", card1_text)
+            self.assertIn("skill_mode: standard", card1_text)
+            self.assertIn("skills_map: {}", card1_text)
             cfg1 = read_project_skill_config(p1.folder_path, vault_root=root)
             self.assertEqual(cfg1.project_type, "internal")
             self.assertEqual(cfg1.skill_mode, "standard")
@@ -253,9 +259,9 @@ class TestProjectsAndBootstrapSkills(unittest.TestCase):
 
             mgr = ProjectManager(root)
             p = mgr.create_project("Aplikacja Testowa", project_type="commercial", skill_mode="custom")
-            plan_file = p.folder_path / "PLAN.md"
-            plan_file.write_text(
-                plan_file.read_text(encoding="utf-8").replace(
+            card_file = p.card_path
+            card_file.write_text(
+                card_file.read_text(encoding="utf-8").replace(
                     "skills_map: {}",
                     "skills_map:\n  designer:\n    - palette-pro",
                 ),
@@ -379,6 +385,33 @@ class TestSkillsInspector(unittest.TestCase):
             # Weryfikacja discover_environment_skills
             env_map = discover_environment_skills(root, search_dirs=[env_root])
             self.assertIn("env-only-skill", env_map)
+
+    def test_skills_inspector_rejects_noncanonical_role_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _build_minimal_vault(root)
+            proj = root / "03 Projekty" / "PR-022 Test Role"
+            proj.mkdir(parents=True)
+            (proj / "PR-022 Test Role.md").write_text(
+                "---\n"
+                "id: PR-022\n"
+                "status: active\n"
+                "project_type: internal\n"
+                "skill_mode: custom\n"
+                "skills_map:\n"
+                "  maks: []\n"
+                "  designer: []\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            ctx = QualityContext(vault_root=root, config=cfg)
+            SkillsInspector(env_search_dirs=[]).inspect(ctx)
+
+            errors = [f for f in ctx.findings if f.level == "error" and f.category == "skills"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn("maks", errors[0].message)
+            self.assertIn("engineer", errors[0].message)
+            self.assertEqual(ctx.stats.get("skill_consistency_errors"), 1)
 
 
 if __name__ == "__main__":

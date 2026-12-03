@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ _script_dir = Path(__file__).resolve().parent.parent
 if str(_script_dir) not in sys.path:
     sys.path.insert(0, str(_script_dir))
 
+from lab_core.schema import get_master_db_connection, init_master_db
 from session_bootstrap import SessionBootstrap, format_text_output
 
 
@@ -55,7 +57,6 @@ class TestSessionBootstrap(unittest.TestCase):
         (self.vault_root / "lab.config.toml").write_text(real_config, encoding="utf-8")
 
         # Pliki zarządcze
-        (self.vault_root / "02 Warsztat" / "Dashboard LAB.md").write_text("---\ntype: cockpit-dashboard\n---\n# Dashboard\n", encoding="utf-8")
         (self.vault_root / "03 Projekty" / "_Spis Projektów.md").write_text("# Spis Projektów\n", encoding="utf-8")
         (self.vault_root / "04 Operacje" / "_Spis Operacji.md").write_text("# Spis Operacji\n", encoding="utf-8")
 
@@ -138,6 +139,8 @@ class TestSessionBootstrap(unittest.TestCase):
         self.assertIn("inbox_items", data)
         self.assertIn("projects_summary", data)
         self.assertIn("telemetry_statusline", data)
+        self.assertIn("skills_eval_alert", data)
+        self.assertEqual(data["skills_eval_alert"], [])
         self.assertIn("ticket", data)
 
     def test_bootstrap_broken_exit_code_cli(self) -> None:
@@ -153,6 +156,110 @@ class TestSessionBootstrap(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertEqual(data["status"], "BROKEN")
         self.assertIsNotNone(data["ticket"])
+
+    def _seed_master_db(self, rows: list) -> Path:
+        db_path = self.vault_root / "07 Bazy Danych" / "lab_master.db"
+        init_master_db(db_path)
+        conn = get_master_db_connection(db_path)
+        try:
+            for row in rows:
+                conn.execute(
+                    """
+                    INSERT INTO subagent_dispatches
+                    (dispatch_time, agent_name, task_type, tokens_used, status, summary_excerpt, note, skill_used, session_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path
+
+    def test_skills_eval_alert_triggers_when_n_ge_5(self) -> None:
+        """Czujnik Gate 5 zwraca wpis dla skilla z N >= 5 (poza 'none') i komunikuje go w trybie tekstowym."""
+        rows = []
+        for idx in range(5):
+            sid = f"sess-skill-{idx}"
+            rows.append(("2026-12-01T10:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "lab-python-architecture", sid))
+            rows.append(("2026-12-01T10:05:00Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", None, "none", sid))
+        for idx in range(5):
+            sid = f"sess-none-{idx}"
+            verdict = "Quality Gate: PASS" if idx < 3 else "Quality Gate: FAIL"
+            rows.append(("2026-12-01T11:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "none", sid))
+            rows.append(("2026-12-01T11:05:00Z", "Ada", "audit", 50, "accepted", verdict, None, "none", sid))
+        for idx in range(2):
+            sid = f"sess-small-{idx}"
+            rows.append(("2026-12-01T12:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "other-skill", sid))
+            rows.append(("2026-12-01T12:05:00Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", None, "none", sid))
+
+        self._seed_master_db(rows)
+        res = SessionBootstrap(vault_root=self.vault_root).run()
+
+        self.assertEqual(res["status"], "READY")
+        alerts = res["skills_eval_alert"]
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(alert["skill"], "lab-python-architecture")
+        self.assertEqual(alert["total"], 5)
+        self.assertEqual(alert["pass_rate"], 100.0)
+        self.assertEqual(alert["none_pass_rate"], 60.0)
+        self.assertEqual(alert["status"], "lepszy niż 'none' (kandydat do promocji)")
+
+        text_out = format_text_output(res)
+        self.assertIn("Ewaluacja skilli", text_out)
+        self.assertIn("lab-python-architecture", text_out)
+
+    def test_skills_eval_alert_empty_when_n_lt_5(self) -> None:
+        """Skille z N < 5 oraz sama grupa 'none' nie generują alertu."""
+        rows = []
+        for idx in range(4):
+            sid = f"sess-skill-{idx}"
+            rows.append(("2026-12-01T10:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "lab-python-architecture", sid))
+            rows.append(("2026-12-01T10:05:00Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", None, "none", sid))
+        for idx in range(5):
+            sid = f"sess-none-{idx}"
+            rows.append(("2026-12-01T11:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "none", sid))
+            rows.append(("2026-12-01T11:05:00Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", None, "none", sid))
+
+        self._seed_master_db(rows)
+        res = SessionBootstrap(vault_root=self.vault_root).run()
+
+        self.assertEqual(res["status"], "READY")
+        self.assertEqual(res["skills_eval_alert"], [])
+        self.assertNotIn("Ewaluacja skilli", format_text_output(res))
+
+    def test_skills_eval_alert_empty_when_no_db_or_no_session_id(self) -> None:
+        """Brak bazy lub tabela bez kolumny session_id zwraca [] i nie psuje bootstrapu."""
+        res_no_db = SessionBootstrap(vault_root=self.vault_root).run()
+        self.assertEqual(res_no_db["status"], "READY")
+        self.assertEqual(res_no_db["skills_eval_alert"], [])
+
+        db_path = self.vault_root / "07 Bazy Danych" / "lab_master.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE subagent_dispatches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dispatch_time TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    task_type TEXT NOT NULL,
+                    tokens_used INTEGER,
+                    status TEXT NOT NULL,
+                    summary_excerpt TEXT,
+                    note TEXT,
+                    skill_used TEXT DEFAULT ''
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        res_legacy = SessionBootstrap(vault_root=self.vault_root).run()
+        self.assertEqual(res_legacy["status"], "READY")
+        self.assertEqual(res_legacy["skills_eval_alert"], [])
 
 
 if __name__ == "__main__":

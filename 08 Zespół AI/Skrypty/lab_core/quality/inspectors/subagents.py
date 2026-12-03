@@ -24,6 +24,7 @@ from lab_core.compliance import (
     _is_claude_code_step,
     find_session_transcript,
     iter_steps,
+    resolve_session_id,
     step_tool_calls,
     transcript_files,
     transcript_path_rejection,
@@ -349,25 +350,43 @@ class SubagentsPolicyInspector(QualityInspector):
         session_dispatches: List[sqlite3.Row],
         engineering_agents: Set[str],
         min_timestamp: Optional[float],
+        current_session_id: str = "",
+        transcript_path: Optional[Path] = None,
     ) -> Set[str]:
-        """Zbiera ścieżki modyfikacji z transkryptów subagentów technicznych powiązanych przez subagent_id."""
+        """Zbiera ścieżki modyfikacji z transkryptów subagentów technicznych powiązanych przez subagent_id i session_id."""
         paths: Set[str] = set()
         seen_ids: Set[str] = set()
-        brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
+        brain_roots: List[Path] = [Path.home() / ".gemini" / "antigravity" / "brain"]
+        if transcript_path is not None:
+            tp = Path(transcript_path)
+            if tp.parent.name == "logs" and tp.parent.parent.name == ".system_generated":
+                local_brain = tp.parent.parent.parent.parent
+                if local_brain not in brain_roots:
+                    brain_roots.insert(0, local_brain)
 
         for row in session_dispatches:
+            row_keys = row.keys()
+            if current_session_id and "session_id" in row_keys:
+                row_sess = str(row["session_id"] or "").strip()
+                if row_sess and row_sess != current_session_id:
+                    continue
             agent = _nfc(str(row["agent_name"] or "").strip().lower())
             task_type = str(row["task_type"] or "").strip().lower()
             if agent not in engineering_agents and task_type != "engineering":
                 continue
-            raw_sid = row["subagent_id"] if "subagent_id" in row.keys() else None
+            raw_sid = row["subagent_id"] if "subagent_id" in row_keys else None
             sid = str(raw_sid or "").strip()
             if not sid or sid in seen_ids or "/" in sid or "\\" in sid or ".." in sid:
                 continue
             seen_ids.add(sid)
-            cand = brain_root / sid / ".system_generated" / "logs" / "transcript.jsonl"
-            if transcript_path_rejection(cand) is None and cand.is_file() and os.access(cand, os.R_OK):
-                paths.update(self._collect_transcript_modified_paths(cand, ctx.vault_root, min_timestamp=min_timestamp))
+            for brain_root in brain_roots:
+                cand = brain_root / sid / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    if transcript_path_rejection(cand) is None and cand.is_file() and os.access(cand, os.R_OK):
+                        paths.update(self._collect_transcript_modified_paths(cand, ctx.vault_root, min_timestamp=min_timestamp))
+                        break
+                except (PermissionError, OSError):
+                    continue
 
         return paths
 
@@ -412,8 +431,9 @@ class SubagentsPolicyInspector(QualityInspector):
                     if fname.endswith(".md") and not fname.startswith(".") and fname not in IGNORED_FILES:
                         session_logs.append(Path(root_str) / fname)
 
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
+        from lab_core.schema import open_master_db_readonly
+
+        conn = open_master_db_readonly(db_path)
         assets_registry_map: Dict[str, Tuple[str, str]] = {}
         try:
             row_tbl = conn.execute(
@@ -424,8 +444,9 @@ class SubagentsPolicyInspector(QualityInspector):
                 return
             dispatch_cols = {r[1] for r in conn.execute("PRAGMA table_info(subagent_dispatches)").fetchall()}
             sub_col = ", subagent_id" if "subagent_id" in dispatch_cols else ""
+            sess_col = ", session_id" if "session_id" in dispatch_cols else ""
             dispatches = conn.execute(
-                f"SELECT id, agent_name, task_type, status, dispatch_time, summary_excerpt, note{sub_col} "
+                f"SELECT id, agent_name, task_type, status, dispatch_time, summary_excerpt, note{sub_col}{sess_col} "
                 "FROM subagent_dispatches WHERE status = 'accepted' ORDER BY id ASC;"
             ).fetchall()
             assets_tbl = conn.execute(
@@ -460,9 +481,20 @@ class SubagentsPolicyInspector(QualityInspector):
             except Exception:
                 pass
 
+        current_session_id = resolve_session_id(transcript_path)
         session_dispatches = []
         has_prior_knowledge_dispatch = False
         for row in dispatches:
+            row_sid = str(row["session_id"] or "").strip() if "session_id" in row.keys() else ""
+            if current_session_id and row_sid:
+                ts_val = self._parse_iso_timestamp(str(row["dispatch_time"] or ""))
+                if row_sid == current_session_id:
+                    session_dispatches.append((ts_val if ts_val is not None else 0.0, int(row["id"]), row))
+                else:
+                    agent_lower = _nfc(str(row["agent_name"] or "").strip().lower())
+                    if agent_lower in domain_b_allowed:
+                        has_prior_knowledge_dispatch = True
+                continue
             if last_checkpoint_mtime is None:
                 session_dispatches.append((0.0, int(row["id"]), row))
                 continue
@@ -490,6 +522,8 @@ class SubagentsPolicyInspector(QualityInspector):
             session_dispatch_rows,
             self._engineering_agent_names(ctx),
             min_timestamp=last_checkpoint_mtime,
+            current_session_id=current_session_id,
+            transcript_path=transcript_path,
         )
 
         modified_code_config = self._filter_modified_code_or_config(ctx, main_ai_paths | eng_subagent_paths)

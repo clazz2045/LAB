@@ -22,13 +22,13 @@ ALLOWED_ENGINE_ENTRYPOINT_SCRIPTS = frozenset({
 
 
 class ManagementFilesInspector(QualityInspector):
-    """Weryfikuje istnienie dokładnie 3 plików zarządczych i brak sztucznej symetrii."""
+    """Weryfikuje istnienie kanonicznych plików zarządczych i brak sztucznej symetrii."""
     name: str = "management_files"
 
     def inspect(self, ctx: QualityContext) -> None:
         present_count = 0
 
-        # A. Weryfikacja 3 wymaganych plików zarządczych dynamicznie z konfiguracji
+        # A. Weryfikacja wymaganych plików zarządczych dynamicznie z konfiguracji
         expected_files = ctx.config.get_management_files(absolute=False)
         for rel_p in expected_files:
             abs_p = ctx.vault_root / rel_p

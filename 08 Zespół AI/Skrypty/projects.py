@@ -759,7 +759,7 @@ class ProjectManager:
         project_type: str = "internal",
         skill_mode: str = "standard",
     ) -> ProjectInfo:
-        """Zakłada kapsułę kolejnego projektu PR-xxx (karta, PLAN.md, progress-report.md, Produkt/) i aktualizuje spis."""
+        """Zakłada kapsułę kolejnego projektu PR-xxx (karta, progress-report.md, Produkt/) i aktualizuje spis."""
         clean_title = re.sub(r'[\\/:*?"<>|]+', "-", title.strip()).strip()
         if not clean_title:
             raise ValueError("Tytuł projektu nie może być pusty.")
@@ -793,7 +793,6 @@ class ProjectManager:
 
         today_str = datetime.date.today().isoformat()
         card_path = folder_path / f"{folder_name}.md"
-        plan_path = folder_path / "PLAN.md"
         progress_path = folder_path / "progress-report.md"
         produkt_dir = folder_path / "Produkt"
 
@@ -805,6 +804,9 @@ class ProjectManager:
                 "type: project\n"
                 f"id: {proj_id}\n"
                 f"status: {canonical_status}\n"
+                f"project_type: {norm_project_type}\n"
+                f"skill_mode: {norm_skill_mode}\n"
+                "skills_map: {}\n"
                 f"created: {today_str}\n"
                 f"updated: {today_str}\n"
                 "tags:\n"
@@ -815,31 +817,13 @@ class ProjectManager:
                 f"> - **Identyfikator:** `{proj_id}`\n"
                 f"> - **Nazwa:** {clean_title}\n"
                 f"> - **Status:** {canonical_status}\n"
+                f"> - **Typ projektu:** `{norm_project_type}`\n"
+                f"> - **Tryb skilli:** `{norm_skill_mode}`\n"
                 f"> - **Folder roboczy:** `{rel_folder}/`\n"
                 f"> - **Kapsuła produktu:** `{rel_folder}/Produkt/`\n"
-                "> - **Plan projektu:** [[PLAN.md]]\n"
                 "> - **Raport postępu:** [[progress-report.md]]\n"
             )
             card_path.write_text(card_content, encoding="utf-8")
-
-            plan_content = (
-                "---\n"
-                "type: project-plan\n"
-                f"id: {proj_id}\n"
-                f"status: {canonical_status}\n"
-                f"project_type: {norm_project_type}\n"
-                f"skill_mode: {norm_skill_mode}\n"
-                "skills_map: {}\n"
-                f"created: {today_str}\n"
-                f"updated: {today_str}\n"
-                "---\n\n"
-                f"# Plan projektu: {proj_id} {clean_title}\n\n"
-                f"- **Karta projektu:** [[{folder_name}.md]]\n"
-                "- **Raport postępu:** [[progress-report.md]]\n"
-                f"- **Typ projektu:** `{norm_project_type}`\n"
-                f"- **Tryb skilli:** `{norm_skill_mode}`\n"
-            )
-            plan_path.write_text(plan_content, encoding="utf-8")
 
             progress_content = (
                 "---\n"

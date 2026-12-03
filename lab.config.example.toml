@@ -22,7 +22,6 @@ root_indicator = "lab.config.toml"
 
 [storage.code_layout]
 canonical_engine = "08 Zespół AI/Skrypty"
-workshop_tools = "02 Warsztat/Skrypty"
 projects_pattern = "03 Projekty/{project_id}/**"
 
 [vcs]
@@ -53,7 +52,6 @@ policy = "daily-journal-wip"
 name = "Warsztat"
 path = "02 Warsztat"
 color = "#d19a66"
-entry_file = "Dashboard LAB.md"
 
 [rooms.r03_projects]
 id = "r03_projects"

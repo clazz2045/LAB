@@ -1512,23 +1512,32 @@ def resolve_workshop_path(custom_path: Optional[Union[str, Path]] = None) -> Pat
     Rozwiązuje ścieżkę do pliku Warsztatu Współpracy:
     Priorytet:
     1. custom_path (jeśli podano).
-    2. core_config.ConfigManager (Aksjomat Nienaruszalności Rdzenia).
-    3. Domyślna ścieżka skarbca '02 Warsztat/Dashboard LAB.md'.
+    2. Aktywna Agenda Robocza w pokoju Warsztat (ConfigManager).
+    3. Domyślna ścieżka skarbca '02 Warsztat/<YYYY-MM-DD> – Agenda Robocza.md'.
     """
     if custom_path:
         p = Path(custom_path).expanduser().resolve()
         return p
 
+    default_name = f"{date.today().isoformat()} – Agenda Robocza.md"
     if ConfigManager is not None:
         try:
             cm = ConfigManager()
             workshop_room = cm.get_room("02")
-            filename = workshop_room.entry_file or "Dashboard LAB.md"
-            return cm.get_room_path(workshop_room.id, absolute=True) / filename
+            ws_dir = cm.get_room_path(workshop_room.id, absolute=True)
+            active_agendas = sorted(
+                [f for f in ws_dir.glob("*– Agenda Robocza.md") if f.is_file()],
+                key=lambda x: x.name,
+                reverse=True,
+            ) if ws_dir.is_dir() else []
+            if active_agendas:
+                return active_agendas[0]
+            filename = workshop_room.entry_file or default_name
+            return ws_dir / filename
         except Exception:
             pass
 
-    return _vault_root / "02 Warsztat" / "Dashboard LAB.md"
+    return _vault_root / "02 Warsztat" / default_name
 
 
 def clean_workshop_telemetry(workshop_path: Union[str, Path]) -> bool:

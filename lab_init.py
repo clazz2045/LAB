@@ -28,6 +28,5 @@ generate_design_tokens_css = _mod.generate_design_tokens_css
 generate_room_readme = _mod.generate_room_readme
 generate_projects_index = _mod.generate_projects_index
 generate_operations_index = _mod.generate_operations_index
-generate_workshop_entry = _mod.generate_workshop_entry
 init_environment = _mod.init_environment
 main = _mod.main

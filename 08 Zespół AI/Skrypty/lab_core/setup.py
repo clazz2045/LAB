@@ -1053,6 +1053,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"{status_icon} Aktualizacja LAB ({res.vault_root}) w {res.elapsed_seconds}s")
         print(f"   Zaktualizowano plików : {len(res.updated_items)}")
         print(f"   Pominięto (aktualne)  : {len(res.skipped_items)}")
+        if res.deprecation_warnings:
+            print("\n⚠️  Wykryto wycofane elementy (bez automatycznej modyfikacji):")
+            for w in res.deprecation_warnings:
+                print(f"   - {w}")
         if res.smoke_check_output:
             print(res.smoke_check_output)
         if res.error_message:

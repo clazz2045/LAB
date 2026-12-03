@@ -48,7 +48,6 @@ from lab_core.templates import (
     generate_operations_index,
     generate_projects_index,
     generate_room_readme,
-    generate_workshop_entry,
 )
 
 

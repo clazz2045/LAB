@@ -79,9 +79,8 @@ class TestLabCoreConstants(unittest.TestCase):
         self.assertIn(".git", IGNORED_DIRS)
         self.assertIn("_archiwum", IGNORED_DIRS)
 
-    def test_management_files_exactly_three(self):
-        self.assertEqual(len(CANONICAL_MANAGEMENT_FILES), 3)
-        self.assertIn("02 Warsztat/Dashboard LAB.md", CANONICAL_MANAGEMENT_FILES)
+    def test_management_files_exactly_two(self):
+        self.assertEqual(len(CANONICAL_MANAGEMENT_FILES), 2)
         self.assertIn("03 Projekty/_Spis Projektów.md", CANONICAL_MANAGEMENT_FILES)
         self.assertIn("04 Operacje/_Spis Operacji.md", CANONICAL_MANAGEMENT_FILES)
 
@@ -246,6 +245,7 @@ class TestLabCoreQuality(unittest.TestCase):
             GovernanceStyleInspector,
             PortabilityInspector,
             EnginePurityInspector,
+            ZeroPipInspector,
             SkillsInspector,
         )
         inspectors = [
@@ -261,9 +261,10 @@ class TestLabCoreQuality(unittest.TestCase):
             GovernanceStyleInspector(),
             PortabilityInspector(),
             EnginePurityInspector(),
+            ZeroPipInspector(),
             SkillsInspector(),
         ]
-        self.assertEqual(len(inspectors), 13)
+        self.assertEqual(len(inspectors), 14)
         for insp in inspectors:
             self.assertTrue(hasattr(insp, "name"))
             self.assertTrue(callable(insp.inspect))
@@ -272,7 +273,7 @@ class TestLabCoreQuality(unittest.TestCase):
         from check_quality import QualityChecker
         root = find_vault_root(_current_dir)
         checker = QualityChecker(vault_root=root)
-        self.assertEqual(len(checker.inspectors), 13)
+        self.assertEqual(len(checker.inspectors), 14)
         report = checker.check_all()
         self.assertIn(report.status, {"ok", "attention", "broken"})
         self.assertEqual(report.rooms_count, 8)
@@ -395,10 +396,6 @@ class TestLabCoreThemesAndTemplates(unittest.TestCase):
         op_room = self.config.get_room("04")
         op_index = lab_core.generate_operations_index(op_room, self.config)
         self.assertIn("Spis Operacji", op_index)
-
-        ws_room = self.config.get_room("02")
-        ws_entry = lab_core.generate_workshop_entry(ws_room, self.config)
-        self.assertIn("Dashboard LAB", ws_entry)
 
         agents_contract = lab_core.generate_agents_contract(self.config)
         self.assertIn("AGENTS.md", agents_contract)

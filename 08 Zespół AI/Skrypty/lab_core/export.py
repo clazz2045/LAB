@@ -153,11 +153,110 @@ def build_full_html(body_html: str, title: str, template: str = "note") -> str:
     return generate_full_html(title, body_html, template=template)
 
 
+_STAR_RUN_RE = re.compile(r"\*+")
+_PLACEHOLDER_LEFT_RE = re.compile(r"@@LABINL\d+@@$")
+_PLACEHOLDER_RIGHT_RE = re.compile(r"^@@LABINL\d+@@")
+
+
+def _is_emphasis_punct(ch: str) -> bool:
+    """Zwraca True, jeśli znak jest znakiem interpunkcyjnym Unicode."""
+    return unicodedata.category(ch).startswith("P")
+
+
 def _apply_emphasis(escaped_text: str) -> str:
-    """Konwertuje **pogrubienie** i *kursywę* na już zeskejpowanym tekście."""
-    text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped_text)
-    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", text)
-    return text
+    """Konwertuje **pogrubienie** i *kursywę* (z zagnieżdżeniami) na już zeskejpowanym tekście."""
+    if "*" not in escaped_text:
+        return escaped_text
+
+    matches = list(_STAR_RUN_RE.finditer(escaped_text))
+    if not matches:
+        return escaped_text
+
+    text_len = len(escaped_text)
+    runs: List[dict] = []
+    for m in matches:
+        start, end = m.start(), m.end()
+        prev_ws = start == 0 or escaped_text[start - 1].isspace()
+        next_ws = end == text_len or escaped_text[end].isspace()
+        prev_placeholder = (
+            start > 0
+            and escaped_text[start - 1] == "@"
+            and bool(_PLACEHOLDER_LEFT_RE.search(escaped_text[:start]))
+        )
+        next_placeholder = (
+            end < text_len
+            and escaped_text[end] == "@"
+            and bool(_PLACEHOLDER_RIGHT_RE.match(escaped_text[end:]))
+        )
+        prev_punct = (
+            start > 0
+            and not prev_ws
+            and not prev_placeholder
+            and _is_emphasis_punct(escaped_text[start - 1])
+        )
+        next_punct = (
+            end < text_len
+            and not next_ws
+            and not next_placeholder
+            and _is_emphasis_punct(escaped_text[end])
+        )
+
+        can_open = (not next_ws) and (not next_punct or prev_ws or prev_punct)
+        can_close = (not prev_ws) and (not prev_punct or next_ws or next_punct)
+        length = end - start
+        runs.append({
+            "start": start,
+            "end": end,
+            "orig": length,
+            "count": length,
+            "can_open": can_open,
+            "can_close": can_close,
+            "open_tags": [],
+            "close_tags": [],
+        })
+
+    for closer_idx, closer in enumerate(runs):
+        while closer["can_close"] and closer["count"] > 0:
+            opener_idx = None
+            for idx in range(closer_idx - 1, -1, -1):
+                opener = runs[idx]
+                if not opener["can_open"] or opener["count"] <= 0:
+                    continue
+                if (opener["can_open"] and opener["can_close"]) or (
+                    closer["can_open"] and closer["can_close"]
+                ):
+                    if (opener["orig"] + closer["orig"]) % 3 == 0 and (
+                        opener["orig"] % 3 != 0 or closer["orig"] % 3 != 0
+                    ):
+                        continue
+                opener_idx = idx
+                break
+
+            if opener_idx is None:
+                break
+
+            opener = runs[opener_idx]
+            use = 2 if (opener["count"] >= 2 and closer["count"] >= 2) else 1
+            tag = "strong" if use == 2 else "em"
+            opener["count"] -= use
+            closer["count"] -= use
+            opener["open_tags"].insert(0, f"<{tag}>")
+            closer["close_tags"].append(f"</{tag}>")
+
+            for between_idx in range(opener_idx + 1, closer_idx):
+                runs[between_idx]["can_open"] = False
+
+    parts: List[str] = []
+    cursor = 0
+    for run in runs:
+        parts.append(escaped_text[cursor:run["start"]])
+        parts.extend(run["close_tags"])
+        if run["count"] > 0:
+            parts.append("*" * run["count"])
+        parts.extend(run["open_tags"])
+        cursor = run["end"]
+    parts.append(escaped_text[cursor:])
+    return "".join(parts)
 
 
 def _render_inline(raw_text: str) -> str:

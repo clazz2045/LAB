@@ -22,10 +22,9 @@ IGNORED_FILES: set[str] = {
     "Thumbs.db",
 }
 
-# Kanoniczne pliki zarządcze (KISS Governance) - domyślny wzorzec fallback (dokładnie 3 pliki)
+# Kanoniczne pliki zarządcze (KISS Governance) - domyślny wzorzec fallback (dokładnie 2 pliki spisowe)
 # Narzędzia i inspektory jakości pobierają ścieżki dynamicznie przez ConfigManager.get_management_files()
 CANONICAL_MANAGEMENT_FILES: tuple[str, ...] = (
-    "02 Warsztat/Dashboard LAB.md",
     "03 Projekty/_Spis Projektów.md",
     "04 Operacje/_Spis Operacji.md",
 )
@@ -101,8 +100,8 @@ THOUGHT_PROCESSED_MARKERS: tuple[str, ...] = (
 )
 
 # Ścisła biała lista kanonicznych plików jądra silnika (Default-Deny dla 08 Zespół AI/Skrypty/)
-# Każdy plik poza tą listą (poza plikami tymczasowymi/systemowymi) powinien trafić do 02 Warsztat/Skrypty/
-# lub właściwego katalogu projektu w 03 Projekty/{project_id}/.
+# Każdy plik poza tą listą (poza plikami tymczasowymi/systemowymi) powinien trafić
+# do właściwego katalogu projektu w 03 Projekty/{project_id}/.
 CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     # Punkty wejścia i dozwolone pliki katalogu głównego Skrypty/
     "__init__.py",
@@ -130,7 +129,6 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "lab_core/compliance.py",
     "lab_core/config.py",
     "lab_core/constants.py",
-    "lab_core/dashboards.py",
     "lab_core/diagnostics.py",
     "lab_core/distillate.py",
     "lab_core/env.py",
@@ -177,6 +175,7 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "lab_core/quality/inspectors/skills.py",
     "lab_core/quality/inspectors/subagents.py",
     "lab_core/quality/inspectors/workshop.py",
+    "lab_core/quality/inspectors/zero_pip.py",
     # Zestaw testów jednostkowych (100% stdlib unittest)
     "tests/__init__.py",
     "tests/test_agenda_workflow.py",

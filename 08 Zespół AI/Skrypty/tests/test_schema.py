@@ -144,6 +144,7 @@ class TestLabMasterSchema(unittest.TestCase):
             self.assertIn("idx_tasks_project", indices)
             self.assertIn("idx_telemetry_session", indices)
             self.assertIn("idx_assets_consumed", indices)
+            self.assertIn("idx_dispatch_session", indices)
         finally:
             conn.close()
 
@@ -234,6 +235,122 @@ class TestLabMasterSchema(unittest.TestCase):
             row2 = conn2.execute("SELECT skill_used FROM subagent_dispatches WHERE id=?", (r2,)).fetchone()
             self.assertEqual(row1["skill_used"], "sqlite-wal")
             self.assertEqual(row2["skill_used"], "")
+        finally:
+            conn2.close()
+
+    def test_open_master_db_readonly_and_immutable_fallback(self):
+        from unittest.mock import patch
+        from lab_core.schema import open_master_db_readonly
+
+        self.assertTrue(init_master_db(self.db_path, instance_name="TEST_LAB"))
+        log_subagent_dispatch(self.db_path, "Maks", "code", "accepted", skill_used="lab-tdd")
+
+        # 1. Normalny odczyt mode=ro
+        conn = open_master_db_readonly(self.db_path)
+        try:
+            row = conn.execute("SELECT agent_name, skill_used FROM subagent_dispatches").fetchone()
+            self.assertEqual((row["agent_name"], row["skill_used"]), ("Maks", "lab-tdd"))
+        finally:
+            conn.close()
+
+        # 2. Fallback na immutable=1 gdy mode=ro rzuca OperationalError (np. piaskownica WAL)
+        real_connect = sqlite3.connect
+        seen_uris = []
+
+        def fake_connect(target, *args, **kwargs):
+            seen_uris.append(target)
+            if "mode=ro" in str(target):
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(target, *args, **kwargs)
+
+        with patch("lab_core.schema.sqlite3.connect", side_effect=fake_connect):
+            imm_conn = open_master_db_readonly(self.db_path)
+            try:
+                row = imm_conn.execute("SELECT agent_name, skill_used FROM subagent_dispatches").fetchone()
+                self.assertEqual((row["agent_name"], row["skill_used"]), ("Maks", "lab-tdd"))
+            finally:
+                imm_conn.close()
+
+        self.assertEqual(len(seen_uris), 2)
+        self.assertIn("mode=ro", seen_uris[0])
+        self.assertIn("immutable=1", seen_uris[1])
+
+    def test_subagent_dispatches_session_id_migration_idempotence_and_edge_cases(self):
+        # 1. Warunek brzegowy: ensure_dispatch_columns na pustej bazie bez tabeli nie rzuca błędu
+        empty_conn = sqlite3.connect(":memory:")
+        try:
+            ensure_dispatch_columns(empty_conn)
+        finally:
+            empty_conn.close()
+
+        # 2. Symulacja starszej bazy z skill_used, ale bez session_id i idx_dispatch_session
+        conn = get_master_db_connection(self.db_path)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE subagent_dispatches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dispatch_time TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    task_type TEXT NOT NULL,
+                    tokens_used INTEGER,
+                    status TEXT NOT NULL,
+                    summary_excerpt TEXT,
+                    note TEXT,
+                    subagent_id TEXT,
+                    content_sha256 TEXT,
+                    skill_used TEXT DEFAULT ''
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO subagent_dispatches
+                    (dispatch_time, agent_name, task_type, tokens_used, status, summary_excerpt, skill_used)
+                VALUES ('2026-11-30T10:00:00Z', 'Kinga', 'code', 150, 'accepted', 'przed migracją', 'sqlite-wal')
+                """
+            )
+            conn.commit()
+
+            # Migracja przez init_master_db (musi przejść bez błędu OperationalError na indeksie)
+            self.assertTrue(init_master_db(self.db_path, instance_name="TEST_LAB"))
+
+            # Idempotentność: ponowne wywołanie ensure_dispatch_columns i init_master_db
+            ensure_dispatch_columns(conn)
+            self.assertTrue(init_master_db(self.db_path, instance_name="TEST_LAB"))
+
+            cols = {row[1]: row[4] for row in conn.execute("PRAGMA table_info(subagent_dispatches)")}
+            self.assertIn("session_id", cols)
+            self.assertEqual(cols["session_id"], "''")
+
+            indices = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_dispatch_session", indices)
+
+            legacy = conn.execute(
+                "SELECT session_id, skill_used FROM subagent_dispatches WHERE summary_excerpt='przed migracją'"
+            ).fetchone()
+            self.assertIsNotNone(legacy)
+            self.assertEqual(legacy["session_id"], "")
+            self.assertEqual(legacy["skill_used"], "sqlite-wal")
+        finally:
+            conn.close()
+
+        # 3. Pozytywne i brzegowe logowanie session_id w log_subagent_dispatch
+        r1 = log_subagent_dispatch(self.db_path, "Kinga", "code", "accepted", session_id="ses-001")
+        r2 = log_subagent_dispatch(self.db_path, "Maks", "code", "accepted", session_id="  ses-002  ")
+        r3 = log_subagent_dispatch(self.db_path, "Ada", "audit", "accepted")
+        r4 = log_subagent_dispatch(self.db_path, "Ada", "audit", "accepted", session_id=None)  # type: ignore[arg-type]
+
+        conn2 = get_master_db_connection(self.db_path)
+        try:
+            rows = {
+                r["id"]: r["session_id"]
+                for r in conn2.execute("SELECT id, session_id FROM subagent_dispatches WHERE id IN (?, ?, ?, ?)", (r1, r2, r3, r4))
+            }
+            self.assertEqual(rows[r1], "ses-001")
+            self.assertEqual(rows[r2], "ses-002")
+            self.assertEqual(rows[r3], "")
+            self.assertEqual(rows[r4], "")
         finally:
             conn2.close()
 

@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS subagent_dispatches (
     note TEXT,
     subagent_id TEXT,
     content_sha256 TEXT,
-    skill_used TEXT DEFAULT ''
+    skill_used TEXT DEFAULT '',
+    session_id TEXT DEFAULT ''
 );
 
 -- 7. Rejestr audytu zgodności sesji głównej (detekcja po fakcie, Faza 6)
@@ -140,12 +141,43 @@ def get_master_db_connection(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
-DISPATCH_EXTRA_COLUMNS = ("note", "subagent_id", "content_sha256", "skill_used")
+def open_master_db_readonly(db_path: Path | str) -> sqlite3.Connection:
+    """Otwiera bazę lab_master.db wyłącznie do odczytu z bezpiecznym fallbackiem immutable=1.
+
+    Najpierw próbuje standardowego trybu ``mode=ro``. Jeśli SQLite WAL zgłosi
+    ``OperationalError`` (np. brak dostępu do plików -wal/-shm w piaskownicy),
+    przełącza się na ``immutable=1``.
+    """
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Brak pliku bazy SQLite: {path}")
+
+    ro_uri = f"{path.as_uri()}?mode=ro"
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(ro_uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        imm_uri = f"{path.as_uri()}?immutable=1"
+        imm_conn = sqlite3.connect(imm_uri, uri=True)
+        imm_conn.row_factory = sqlite3.Row
+        return imm_conn
+
+
+DISPATCH_EXTRA_COLUMNS = ("note", "subagent_id", "content_sha256", "skill_used", "session_id")
 DISPATCH_COLUMN_DEFS = {
     "note": "TEXT",
     "subagent_id": "TEXT",
     "content_sha256": "TEXT",
     "skill_used": "TEXT DEFAULT ''",
+    "session_id": "TEXT DEFAULT ''",
 }
 ASSETS_EXTRA_COLUMNS = ("stage", "content_sha256")
 TELEMETRY_EXTRA_COLUMNS = (
@@ -163,7 +195,7 @@ TELEMETRY_EXTRA_COLUMNS = (
 
 
 def ensure_dispatch_columns(conn: sqlite3.Connection) -> None:
-    """Wstecznie zgodna migracja: dodaje brakujące kolumny adnotacji do subagent_dispatches."""
+    """Wstecznie zgodna migracja: dodaje brakujące kolumny adnotacji i indeks sesji do subagent_dispatches."""
     existing = {row[1] for row in conn.execute("PRAGMA table_info(subagent_dispatches)")}
     if not existing:
         return
@@ -171,6 +203,7 @@ def ensure_dispatch_columns(conn: sqlite3.Connection) -> None:
         if col not in existing:
             col_def = DISPATCH_COLUMN_DEFS.get(col, "TEXT")
             conn.execute(f"ALTER TABLE subagent_dispatches ADD COLUMN {col} {col_def}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_session ON subagent_dispatches(session_id)")
 
 
 def ensure_assets_columns(conn: sqlite3.Connection) -> None:
@@ -259,6 +292,7 @@ def log_subagent_dispatch(
     content_sha256: Optional[str] = None,
     note: Optional[str] = None,
     skill_used: str = "",
+    session_id: str = "",
 ) -> int:
     """Zapisuje wywołanie subagenta w rejestrze i zwraca ID wiersza.
 
@@ -266,6 +300,7 @@ def log_subagent_dispatch(
     """
     excerpt = summary_excerpt[:300] if summary_excerpt else None
     skill_val = str(skill_used or "").strip()
+    session_val = str(session_id or "").strip()
     conn = get_master_db_connection(db_path)
     try:
         with conn:
@@ -274,8 +309,8 @@ def log_subagent_dispatch(
                 """
                 INSERT INTO subagent_dispatches
                     (dispatch_time, agent_name, task_type, tokens_used, status, summary_excerpt,
-                     subagent_id, content_sha256, note, skill_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     subagent_id, content_sha256, note, skill_used, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     datetime.now(timezone.utc).isoformat(),
@@ -288,6 +323,7 @@ def log_subagent_dispatch(
                     content_sha256,
                     note,
                     skill_val,
+                    session_val,
                 ),
             )
             return int(cur.lastrowid)

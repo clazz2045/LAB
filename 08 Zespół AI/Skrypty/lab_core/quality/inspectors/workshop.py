@@ -247,20 +247,9 @@ class WorkshopAndThoughtsInspector(QualityInspector):
 
         # 1. Sprawdź czy w Warsztacie nie ma nieautoryzowanych plików luźnych
         ALLOWED_WORKSHOP_ENTRIES = {
-            "dashboard lab.md",
-            "narzędziownia.md",
             "_archiwum",
             ".ds_store",
         }
-        workshop_tools = getattr(getattr(ctx.config, "code_layout", None), "workshop_tools", "02 Warsztat/Skrypty")
-        workshop_tools_parts = Path(workshop_tools).parts
-        if (
-            len(workshop_tools_parts) >= 2
-            and normalize_nfc(workshop_tools_parts[0]).lower() == normalize_nfc(workshop_room.path).lower()
-        ):
-            ALLOWED_WORKSHOP_ENTRIES.add(normalize_nfc(workshop_tools_parts[1]).lower())
-        else:
-            ALLOWED_WORKSHOP_ENTRIES.add("skrypty")
         for item in workshop_path.iterdir():
             if item.name.startswith(".") and item.name != ".DS_Store":
                 continue
@@ -287,7 +276,7 @@ class WorkshopAndThoughtsInspector(QualityInspector):
                     room=workshop_room.id,
                     message=(
                         f"Naruszenie czystości Warsztatu: wykryto nieoczekiwany element '{item.name}' w '{workshop_room.path}'. "
-                        f"Wyczyszczony Warsztat powinien zawierać wyłącznie plik 'Dashboard LAB.md', dzienną agendę WIP ('YYYY-MM-DD ...'), tymczasowe notatki robocze ('TMP - <tytuł>.md') oraz '_archiwum/'."
+                        f"Wyczyszczony Warsztat powinien zawierać wyłącznie dzienną agendę WIP ('YYYY-MM-DD ...'), tymczasowe notatki robocze ('TMP - <tytuł>.md') oraz '_archiwum/'."
                     ),
                 )
 
@@ -295,8 +284,11 @@ class WorkshopAndThoughtsInspector(QualityInspector):
         active_agendas = sorted([f for f in workshop_path.glob("*– Agenda Robocza.md") if f.is_file()], key=lambda x: x.name, reverse=True)
         if active_agendas:
             main_file = active_agendas[0]
+        elif workshop_room.entry_file:
+            main_file = workshop_path / workshop_room.entry_file
         else:
-            main_file = workshop_path / (workshop_room.entry_file or "Dashboard LAB.md")
+            ctx.stats["workshop_hygiene_clean"] = True
+            return
 
         if not main_file.is_file():
             ctx.stats["workshop_hygiene_clean"] = True

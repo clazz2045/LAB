@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,7 +44,9 @@ from lab_core.compliance import (
     INVOKE_TOOL,
     _call_args,
     claude_code_transcript_from_env,
+    codex_transcript_from_env,
     iter_steps,
+    resolve_session_id,
     session_transcript_from_harness,
     step_tool_calls,
     transcript_files,
@@ -55,12 +59,19 @@ from lab_core.distillate import (
     validate_dispatch_guard,
     validate_sat_distillate,
 )
-from lab_core.schema import init_master_db, log_subagent_dispatch
+from lab_core.markdown import normalize_nfc
+from lab_core.schema import init_master_db, log_subagent_dispatch, open_master_db_readonly
+from lab_core.skills import (
+    discover_environment_skills,
+    discover_skills,
+    read_project_skill_config,
+)
 
 MASTER_DB_NAME = "lab_master.db"
 
 _SENDER_RE = re.compile(r"\bsender=(\S+)")
 _BODY_RE = re.compile(r"\bcontent=(.*?)(?:\n?</SYSTEM_MESSAGE>\s*)?$", re.DOTALL)
+_VERDICT_RE = re.compile(r"quality\s+gate\s*:?\s*(pass|fail)\b", re.IGNORECASE)
 
 
 def normalize_distillate(text: str) -> str:
@@ -84,38 +95,59 @@ def _accept_transcripts(paths: List[Path]) -> List[Path]:
     return out
 
 
-def candidate_transcripts(explicit: Optional[Path] = None, brain_dir: Optional[Path] = None) -> List[Path]:
-    """Lista czytelnych transkryptów do przeszukania (jawny > LAB_TRANSCRIPT_PATH > sesja Claude Code > sesja harnessu > brain/).
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
-    Każda kandydująca ścieżka przechodzi przez compliance.transcript_path_rejection (dozwolone: ~/.claude/projects,
-    ~/.gemini/antigravity/brain). Powiązanie jest dowodem samo w sobie (wiadomość od konkretnego nadawcy / tool_result
-    konkretnego wywołania), więc nie zgadujemy "aktywnej" sesji.
+
+def candidate_transcripts(explicit: Optional[Path] = None, brain_dir: Optional[Path] = None) -> List[Path]:
+    """Lista czytelnych transkryptów do przeszukania (jawny > LAB_TRANSCRIPT_PATH > Claude Code > Codex CLI > harness > brain/).
+
+    Każda kandydująca ścieżka przechodzi przez compliance.transcript_path_rejection.
+    Unika zawodnego base_dir.glob(...) na macOS sandboxie (bezpośrednie iterdir() z obsługą PermissionError/OSError).
     """
     if explicit is not None:
-        p = Path(explicit).expanduser().resolve()
-        return _accept_transcripts([p]) if p.is_file() and os.access(p, os.R_OK) else []
+        try:
+            p = Path(explicit).expanduser().resolve()
+            return _accept_transcripts([p]) if p.is_file() and os.access(p, os.R_OK) else []
+        except OSError:
+            return []
     env_override = os.environ.get("LAB_TRANSCRIPT_PATH")
     if env_override:
-        p = Path(env_override).expanduser().resolve()
-        return _accept_transcripts([p]) if p.is_file() and os.access(p, os.R_OK) else []
+        try:
+            p = Path(env_override).expanduser().resolve()
+            return _accept_transcripts([p]) if p.is_file() and os.access(p, os.R_OK) else []
+        except OSError:
+            return []
     cc = claude_code_transcript_from_env()
     if cc is not None:
         return _accept_transcripts([cc])
+    codex = codex_transcript_from_env()
+    if codex is not None:
+        return _accept_transcripts([codex])
     harness = session_transcript_from_harness(brain_dir)
     if harness is not None:
         return _accept_transcripts([harness])
+
     base_dir = Path(brain_dir).expanduser().resolve() if brain_dir else (Path.home() / ".gemini" / "antigravity" / "brain")
     found: List[Path] = []
     try:
-        for cand in base_dir.glob("*/.system_generated/logs/transcript.jsonl"):
+        if not base_dir.is_dir():
+            return []
+        for entry in base_dir.iterdir():
             try:
+                if not entry.is_dir():
+                    continue
+                cand = entry / ".system_generated" / "logs" / "transcript.jsonl"
                 if cand.is_file() and os.access(cand, os.R_OK):
                     found.append(cand)
-            except OSError:
+            except (PermissionError, OSError):
                 continue
-    except OSError:
+    except (PermissionError, OSError):
         return []
-    ordered = sorted(found, key=lambda x: x.stat().st_mtime, reverse=True)
+    ordered = sorted(found, key=_safe_mtime, reverse=True)
     return _accept_transcripts(ordered)
 
 
@@ -352,6 +384,104 @@ def verify_transcript_has_subagent_call(transcript_path: Path) -> bool:
     return False
 
 
+def _resolve_role_keys(config: ConfigManager, agent: str, agent_name: str) -> set[str]:
+    """Zbiera znormalizowane identyfikatory roli (role_key oraz assigned_name) dla agenta."""
+    keys: set[str] = set()
+    for raw in (agent, agent_name):
+        norm = normalize_nfc(str(raw or "")).strip().lower()
+        if norm:
+            keys.add(norm)
+    team = config.ai_team
+    members = [team.coordinator, team.governance_qa, *team.specialists]
+    for member in members:
+        rk = normalize_nfc(member.role_key).strip().lower()
+        an = normalize_nfc(member.assigned_name).strip().lower()
+        if rk in keys or an in keys:
+            if rk:
+                keys.add(rk)
+            if an:
+                keys.add(an)
+    return keys
+
+
+def validate_skill_argument(
+    root: Path,
+    config: ConfigManager,
+    agent: str,
+    agent_name: str,
+    skill_used: str,
+    project_dir: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[str]]:
+    """Waliduje parametr --skill względem skilli skarbca, środowiska i projektu.
+
+    Zwraca (ok, znormalizowany_slug_lub_none, komunikat_bledu).
+    Nigdy nie zwraca pustego stringa jako wartości do zapisu w DB.
+    """
+    role_keys = _resolve_role_keys(config, agent, agent_name)
+    shelf_skills = discover_skills(root, config=config)
+    valid_slugs: set[str] = set()
+    role_available_slugs: set[str] = set()
+
+    for sm in shelf_skills:
+        if not sm.valid:
+            continue
+        slug_norm = normalize_nfc(sm.slug).strip().lower()
+        if not slug_norm:
+            continue
+        valid_slugs.add(slug_norm)
+        if sm.name:
+            valid_slugs.add(normalize_nfc(sm.name).strip().lower())
+        skill_roles = {
+            normalize_nfc(part).strip().lower()
+            for part in str(sm.role or "").split(",")
+            if part.strip()
+        }
+        if skill_roles & role_keys:
+            role_available_slugs.add(slug_norm)
+
+    try:
+        env_skills = discover_environment_skills(root)
+        valid_slugs.update(env_skills.keys())
+    except OSError:
+        pass
+
+    if project_dir is not None:
+        proj_cfg = read_project_skill_config(Path(project_dir), vault_root=root)
+        for map_role, slugs in proj_cfg.skills_map.items():
+            if normalize_nfc(map_role).strip().lower() in role_keys:
+                for slug in slugs:
+                    s_norm = normalize_nfc(slug).strip().lower()
+                    if s_norm:
+                        role_available_slugs.add(s_norm)
+
+    raw_skill = normalize_nfc(str(skill_used or "")).strip()
+    skill_norm = raw_skill.lower()
+
+    if skill_norm == "none":
+        return True, "none", None
+
+    if not skill_norm:
+        if role_available_slugs:
+            avail = ", ".join(sorted(role_available_slugs))
+            return (
+                False,
+                "none",
+                f"Brak parametru --skill dla roli '{agent_name}', która posiada dostępne skille ({avail}). "
+                "Podaj '--skill <slug>' lub jawnie '--skill none'.",
+            )
+        return True, "none", None
+
+    if skill_norm not in valid_slugs:
+        return (
+            False,
+            raw_skill,
+            f"Nieznany skill '{raw_skill}' (brak w rejestrze skilli skarbca i środowiska). "
+            "Podaj istniejący slug lub '--skill none'.",
+        )
+
+    return True, raw_skill, None
+
+
 def run_gate(
     text: str,
     agent: str,
@@ -364,6 +494,7 @@ def run_gate(
     enforce_binding: bool = True,
     brain_dir: Optional[Path] = None,
     skill_used: str = "",
+    project_dir: Optional[Path] = None,
 ) -> int:
     """Waliduje destylat, loguje wynik w rejestrze i zwraca kod wyjścia (0 = accepted).
 
@@ -389,6 +520,13 @@ def run_gate(
     if not guard_ok and guard_err:
         ok = False
         problems_list.append(guard_err)
+
+    skill_ok, skill_clean, skill_err = validate_skill_argument(
+        root, config, agent, agent_name, skill_used, project_dir=project_dir
+    )
+    if not skill_ok and skill_err:
+        ok = False
+        problems_list.append(skill_err)
 
     actual_sha = distillate_sha256(text)
     if enforce_binding:
@@ -419,15 +557,18 @@ def run_gate(
         verdicts = re.findall(r"quality\s+gate\s*:\s*(pass|fail)\b", text, re.IGNORECASE)
         if verdicts:
             dispatch_note = f"Quality Gate: {verdicts[-1].upper()}"
+    session_id_val = resolve_session_id(transcript_path)
     row_id = log_subagent_dispatch(
         db_path, agent_name, task_type, status, tokens_used, excerpt,
         subagent_id=subagent_id if enforce_binding else None,
         content_sha256=actual_sha if enforce_binding else None,
         note=dispatch_note,
-        skill_used=skill_used,
+        skill_used=skill_clean,
+        session_id=session_id_val,
     )
 
-    print(f"[subagent_gate] {agent_name}/{task_type}: {status.upper()} (~{estimate_tokens(text)} tok, wpis #{row_id})")
+    skill_suffix = f" [skill: {skill_clean}]" if skill_clean else ""
+    print(f"[subagent_gate] {agent_name}/{task_type}: {status.upper()} (~{estimate_tokens(text)} tok, wpis #{row_id}){skill_suffix}")
     for problem in problems_list:
         print(f"  - {problem}")
     return 0 if ok else 1
@@ -464,6 +605,7 @@ def run_auto_bind(
     transcript_path: Optional[Path] = None,
     brain_dir: Optional[Path] = None,
     skill_used: str = "",
+    project_dir: Optional[Path] = None,
 ) -> int:
     """Wyszukuje najnowszą wiadomość subagenta w transkrypcie, wylicza SHA-256 i rejestruje destylat."""
     sid = str(subagent_id).strip()
@@ -484,6 +626,7 @@ def run_auto_bind(
             content_sha256=None,
             brain_dir=brain_dir,
             skill_used=skill_used,
+            project_dir=project_dir,
         )
     sha = distillate_sha256(extracted)
     return run_gate(
@@ -497,7 +640,218 @@ def run_auto_bind(
         content_sha256=sha,
         brain_dir=brain_dir,
         skill_used=skill_used,
+        project_dir=project_dir,
     )
+
+
+def _extract_audit_verdict(audit_row: Optional[sqlite3.Row]) -> str:
+    """Parsuje werdykt pass/fail z audytu Ady (summary_excerpt ma priorytet nad note)."""
+    if audit_row is None:
+        return "no_audit"
+    summary = str(audit_row["summary_excerpt"] or "")
+    verdicts = _VERDICT_RE.findall(summary)
+    if verdicts:
+        return verdicts[-1].lower()
+    note = str(audit_row["note"] or "")
+    verdicts = _VERDICT_RE.findall(note)
+    if verdicts:
+        return verdicts[-1].lower()
+    return "no_audit"
+
+
+def _find_matching_audit(session_rows: List[sqlite3.Row], work_idx: int) -> Optional[sqlite3.Row]:
+    """Wiąże wywołanie robocze z najbliższym kolejnym Ada/audit (accepted) przed kolejnym wywołaniem tej samej pary."""
+    work = session_rows[work_idx]
+    work_key = (str(work["agent_name"] or "").strip(), str(work["task_type"] or "").strip())
+    for cand in session_rows[work_idx + 1:]:
+        cand_agent = str(cand["agent_name"] or "").strip()
+        cand_task = str(cand["task_type"] or "").strip()
+        if (cand_agent, cand_task) == work_key:
+            break
+        if cand_agent.lower() == "ada" and cand_task.lower() == "audit" and cand["status"] == "accepted":
+            return cand
+    return None
+
+
+def _skill_promotion_status(
+    skill_used: str,
+    n: int,
+    pass_rate: Optional[float],
+    none_pass_rate: Optional[float],
+) -> str:
+    """Wyznacza status promocji skilla zgodnie z regułą z _Księga Governance LAB.md."""
+    if n < 5:
+        return "za mało danych"
+    if skill_used == "none":
+        return "grupa kontrolna"
+    if pass_rate is None:
+        return "brak audytów"
+    if none_pass_rate is None:
+        return "brak grupy kontrolnej 'none'"
+    if pass_rate > none_pass_rate:
+        return "lepszy niż 'none' (kandydat do promocji)"
+    if pass_rate == none_pass_rate:
+        return "równy 'none' (brak poprawy)"
+    return "gorszy niż 'none' (do wycofania)"
+
+
+def evaluate_skills_report(
+    db_path: Optional[Path | str] = None,
+    from_date: str = "2026-12-01",
+    vault_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Raport ewaluacji skilli (read-only) na podstawie subagent_dispatches."""
+    if db_path is None:
+        root = Path(vault_root).resolve() if vault_root else find_vault_root()
+        cfg = ConfigManager(vault_root=root)
+        resolved_db = (root / cfg.get_room_by_role("sqlite-relational").path / MASTER_DB_NAME).resolve()
+    else:
+        resolved_db = Path(db_path).resolve()
+
+    empty_report: Dict[str, Any] = {
+        "from_date": from_date,
+        "db_path": str(resolved_db),
+        "total_dispatches": 0,
+        "total_audits": 0,
+        "skills": [],
+    }
+    if not resolved_db.is_file():
+        return empty_report
+
+    conn = open_master_db_readonly(resolved_db)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(subagent_dispatches)").fetchall()}
+        if "session_id" not in cols:
+            return empty_report
+
+        rows = conn.execute(
+            """
+            SELECT id, dispatch_time, agent_name, task_type, tokens_used, status,
+                   summary_excerpt, note, skill_used, session_id
+            FROM subagent_dispatches
+            WHERE dispatch_time >= ? AND TRIM(COALESCE(session_id, '')) != ''
+            ORDER BY id ASC
+            """,
+            (from_date,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return empty_report
+
+    by_session: Dict[str, List[sqlite3.Row]] = {}
+    total_audits = 0
+    for row in rows:
+        sid = str(row["session_id"]).strip()
+        by_session.setdefault(sid, []).append(row)
+        if (
+            str(row["agent_name"] or "").strip().lower() == "ada"
+            and str(row["task_type"] or "").strip().lower() == "audit"
+            and row["status"] == "accepted"
+        ):
+            total_audits += 1
+
+    groups: Dict[str, Dict[str, Any]] = {}
+    total_dispatches = 0
+    for s_rows in by_session.values():
+        for idx, work in enumerate(s_rows):
+            if str(work["agent_name"] or "").strip().lower() == "ada":
+                continue
+            total_dispatches += 1
+            skill = str(work["skill_used"] or "").strip() or "none"
+            bucket = groups.setdefault(
+                skill,
+                {"N": 0, "accepted": 0, "rejected": 0, "pass_count": 0, "fail_count": 0, "no_audit": 0, "tokens": []},
+            )
+            bucket["N"] += 1
+            if work["status"] == "accepted":
+                bucket["accepted"] += 1
+            elif work["status"] == "rejected":
+                bucket["rejected"] += 1
+
+            verdict = _extract_audit_verdict(_find_matching_audit(s_rows, idx))
+            if verdict == "pass":
+                bucket["pass_count"] += 1
+            elif verdict == "fail":
+                bucket["fail_count"] += 1
+            else:
+                bucket["no_audit"] += 1
+
+            if work["tokens_used"] is not None:
+                bucket["tokens"].append(int(work["tokens_used"]))
+
+    if total_dispatches == 0:
+        return {
+            "from_date": from_date,
+            "db_path": str(resolved_db),
+            "total_dispatches": 0,
+            "total_audits": total_audits,
+            "skills": [],
+        }
+
+    raw_entries: List[Dict[str, Any]] = []
+    none_pass_rate: Optional[float] = None
+    for skill, bucket in groups.items():
+        n = bucket["N"]
+        audited = bucket["pass_count"] + bucket["fail_count"]
+        pass_rate = round(100.0 * bucket["pass_count"] / audited, 1) if audited > 0 else None
+        tokens = bucket["tokens"]
+        avg_tokens = round(statistics.mean(tokens), 1) if tokens else None
+        median_tokens = round(statistics.median(tokens), 1) if tokens else None
+        if skill == "none":
+            none_pass_rate = pass_rate
+        raw_entries.append(
+            {
+                "skill_used": skill,
+                "N": n,
+                "accepted": bucket["accepted"],
+                "rejected": bucket["rejected"],
+                "pass_count": bucket["pass_count"],
+                "fail_count": bucket["fail_count"],
+                "no_audit": bucket["no_audit"],
+                "pass_rate": pass_rate,
+                "avg_tokens": avg_tokens,
+                "median_tokens": median_tokens,
+                "tokens_coverage": f"{len(tokens)}/{n}",
+            }
+        )
+
+    for entry in raw_entries:
+        entry["status"] = _skill_promotion_status(
+            entry["skill_used"], entry["N"], entry["pass_rate"], none_pass_rate
+        )
+
+    raw_entries.sort(key=lambda item: (item["skill_used"] != "none", -item["N"], item["skill_used"]))
+    return {
+        "from_date": from_date,
+        "db_path": str(resolved_db),
+        "total_dispatches": total_dispatches,
+        "total_audits": total_audits,
+        "skills": raw_entries,
+    }
+
+
+def format_skills_report_table(report: Dict[str, Any]) -> str:
+    """Formatuje raport ewaluacji skilli jako zwięzłą tabelę tekstową."""
+    if report.get("total_dispatches", 0) == 0 or not report.get("skills"):
+        return f"Brak wywołań z session_id od {report.get('from_date', '')} (total_dispatches: 0)."
+
+    lines = [
+        f"Ewaluacja skilli od {report['from_date']} (wywołania: {report['total_dispatches']}, audyty Ady: {report['total_audits']})",
+        f"{'skill_used':<28} {'N':>3} {'acc/rej':>7} {'PASS':>4} {'FAIL':>4} {'n/a':>4} {'%PASS':>7} {'avg_tok':>8} {'med_tok':>8} {'tok_cov':>7}  status",
+        "-" * 112,
+    ]
+    for row in report["skills"]:
+        acc_rej = f"{row['accepted']}/{row['rejected']}"
+        pass_rate_s = f"{row['pass_rate']:.1f}%" if row["pass_rate"] is not None else "n/a"
+        avg_s = f"{row['avg_tokens']:.1f}" if row["avg_tokens"] is not None else "n/a"
+        med_s = f"{row['median_tokens']:.1f}" if row["median_tokens"] is not None else "n/a"
+        lines.append(
+            f"{row['skill_used']:<28} {row['N']:>3} {acc_rej:>7} {row['pass_count']:>4} {row['fail_count']:>4} "
+            f"{row['no_audit']:>4} {pass_rate_s:>7} {avg_s:>8} {med_s:>8} {row['tokens_coverage']:>7}  {row['status']}"
+        )
+    return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -512,8 +866,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--print-sha", action="store_true", help="Wypisz SHA-256 destylatu i zakończ")
     parser.add_argument("--check-only", action="store_true", help="Lokalna walidacja formatu SAT i limitu tokenów bez transkryptu i zapisu do DB")
     parser.add_argument("--auto-bind", action="store_true", help="Automatycznie pobierz najnowszą wiadomość od --subagent-id z transkryptu, wylicz SHA-256 i zarejestruj")
-    parser.add_argument("--skill", default="", help="Nazwa użytego skilla (opcjonalnie, domyślnie puste)")
+    parser.add_argument("--skill", default="", help="Slug użytego skilla (lub 'none' gdy żaden nie był użyty)")
+    parser.add_argument("--project", default=None, help="Ścieżka katalogu projektu (opcjonalnie do weryfikacji skills_map)")
+    parser.add_argument("--eval-skills", action="store_true", help="Tryb raportowy read-only: ewaluacja skuteczności skilli wg session_id")
+    parser.add_argument("--from", dest="from_date", default="2026-12-01", help="Dolna granica daty dla --eval-skills (domyślnie 2026-12-01)")
+    parser.add_argument("--json", action="store_true", help="Wypisz raport --eval-skills w formacie JSON")
+    parser.add_argument("--db-path", default=None, help="Ścieżka do bazy SQLite (domyślnie lab_master.db z ConfigManager)")
     args = parser.parse_args(argv)
+
+    if args.eval_skills:
+        report = evaluate_skills_report(db_path=args.db_path, from_date=args.from_date)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_skills_report_table(report))
+        return 0
 
     if args.check_only:
         text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
@@ -527,6 +894,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.agent or not args.task_type:
         parser.error("--agent i --task-type są wymagane")
     t_path = Path(args.transcript_path) if args.transcript_path else None
+    p_dir = Path(args.project) if args.project else None
 
     if args.auto_bind:
         if not args.subagent_id or not str(args.subagent_id).strip():
@@ -538,6 +906,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             tokens_used=args.tokens,
             transcript_path=t_path,
             skill_used=args.skill,
+            project_dir=p_dir,
         )
 
     text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
@@ -545,6 +914,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         text, args.agent, args.task_type, args.tokens,
         transcript_path=t_path, subagent_id=args.subagent_id, content_sha256=args.sha256,
         skill_used=args.skill,
+        project_dir=p_dir,
     )
 
 

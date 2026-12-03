@@ -744,7 +744,8 @@ class TestSubagentOptimizationsAndCompactCheckpoint(unittest.TestCase):
             self.assertEqual(row["status"], "accepted")
             self.assertEqual(row["subagent_id"], SUB_ID)
             self.assertEqual(row["content_sha256"], distillate_sha256(newer))
-            self.assertEqual(row["skill_used"], "")
+            self.assertEqual(row["skill_used"], "none")
+            self.assertTrue(bool(row["session_id"]))
         finally:
             conn.close()
         self.assertTrue(tr_full.exists())
@@ -753,6 +754,15 @@ class TestSubagentOptimizationsAndCompactCheckpoint(unittest.TestCase):
         import contextlib
         import io
         from lab_core.subagents import main as subagents_main
+
+        skills_dir = self.tmp / "08 Zespół AI" / "Skille"
+        for slug in ("modern-web-guidance", "sqlite-wal"):
+            sdir = skills_dir / slug
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "SKILL.md").write_text(
+                f"---\nname: {slug}\ndescription: Test skill {slug}\nrole: engineer\n---\n# {slug}\n",
+                encoding="utf-8",
+            )
 
         tr = _write(
             self.tr_dir / "t.jsonl",
@@ -775,6 +785,7 @@ class TestSubagentOptimizationsAndCompactCheckpoint(unittest.TestCase):
                     "--skill", "modern-web-guidance",
                 ])
             self.assertEqual(rc_gate, 0)
+            self.assertIn("[skill: modern-web-guidance]", buf.getvalue())
 
             buf2 = io.StringIO()
             with contextlib.redirect_stdout(buf2):
@@ -836,6 +847,298 @@ class TestSubagentOptimizationsAndCompactCheckpoint(unittest.TestCase):
         self.assertEqual(full["files_touched_count"], 15)
         self.assertEqual(len(full["files_touched"]), 15)
         self.assertNotIn("files_touched_truncated", full)
+
+    def test_skill_validation_requires_skill_or_none_when_role_has_skills(self):
+        skills_dir = self.tmp / "08 Zespół AI" / "Skille" / "lab-python-architecture"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: lab-python-architecture\ndescription: Python arch\nrole: engineer\n---\n# Skill\n",
+            encoding="utf-8",
+        )
+        tr = _write(self.tr_dir / "t_skill.jsonl", [_invoke(1, role="Maks"), _sys_msg(SUB_ID, GOOD, 2)])
+        sha = distillate_sha256(GOOD)
+
+        # Brak --skill dla roli z dostępnymi skillami -> odrzucony, ale zapisany z "none" (nigdy "")
+        rc_empty = run_gate(GOOD, "Maks", "code", vault_root=self.tmp, transcript_path=tr, subagent_id=SUB_ID, content_sha256=sha)
+        self.assertEqual(rc_empty, 1)
+
+        # Nieznany slug -> odrzucony
+        rc_bad = run_gate(GOOD, "Maks", "code", vault_root=self.tmp, transcript_path=tr, subagent_id=SUB_ID, content_sha256=sha, skill_used="nieznany-slug-xyz")
+        self.assertEqual(rc_bad, 1)
+
+        # Poprawny slug -> accepted
+        rc_ok = run_gate(GOOD, "Maks", "code", vault_root=self.tmp, transcript_path=tr, subagent_id=SUB_ID, content_sha256=sha, skill_used="lab-python-architecture")
+        self.assertEqual(rc_ok, 0)
+
+        # Jawne 'none' -> accepted
+        rc_none = run_gate(GOOD, "Maks", "code", vault_root=self.tmp, transcript_path=tr, subagent_id=SUB_ID, content_sha256=sha, skill_used="none")
+        self.assertEqual(rc_none, 0)
+
+        # Rola bez przypisanych skilli (np. Klara) bez --skill -> domyślnie "none" i accepted
+        tr_klara = _write(self.tr_dir / "t_klara.jsonl", [_invoke(1, role="Klara"), _sys_msg(SUB_ID, GOOD, 2)])
+        rc_klara = run_gate(GOOD, "Klara", "research", vault_root=self.tmp, transcript_path=tr_klara, subagent_id=SUB_ID, content_sha256=sha)
+        self.assertEqual(rc_klara, 0)
+
+        conn = get_master_db_connection(self.db)
+        try:
+            empty_rows = conn.execute("SELECT COUNT(*) FROM subagent_dispatches WHERE skill_used = ''").fetchone()[0]
+            self.assertEqual(empty_rows, 0)
+        finally:
+            conn.close()
+
+    def test_skill_validation_project_skills_map(self):
+        proj_dir = self.tmp / "03 Projekty" / "PR-099 Test"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "PLAN.md").write_text(
+            "---\nproject_type: internal\nskill_mode: standard\nskills_map:\n  engineer:\n    - lab-evidence-testing\n---\n# Plan\n",
+            encoding="utf-8",
+        )
+        tr = _write(self.tr_dir / "t_proj.jsonl", [_invoke(1, role="Maks"), _sys_msg(SUB_ID, GOOD, 2)])
+        sha = distillate_sha256(GOOD)
+        rc = run_gate(GOOD, "Maks", "code", vault_root=self.tmp, transcript_path=tr, subagent_id=SUB_ID, content_sha256=sha, project_dir=proj_dir)
+        self.assertEqual(rc, 1)
+
+    def test_compliance_metadata_codex_vault_fallback_and_resolve_session_id(self):
+        import re as _re
+        from lab_core.compliance import (
+            allowed_transcript_roots,
+            claude_code_transcript_from_env,
+            codex_transcript_from_env,
+            find_session_transcript,
+            resolve_session_id,
+            session_transcript_from_harness,
+        )
+
+        home_dir = Path.home()
+
+        # 1. ANTIGRAVITY_SOURCE_METADATA
+        meta_cid = "conv-meta-999"
+        meta_tr = home_dir / ".gemini" / "antigravity" / "brain" / meta_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        meta_tr.parent.mkdir(parents=True, exist_ok=True)
+        _write(meta_tr, [{"step_index": 0, "source": "USER_EXPLICIT", "content": "hi"}])
+        meta_json = json.dumps({"tool": {"conversationId": meta_cid}})
+        with patch.dict(os.environ, {"ANTIGRAVITY_SOURCE_METADATA": meta_json}, clear=False):
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            self.assertEqual(session_transcript_from_harness(), meta_tr)
+            self.assertEqual(resolve_session_id(), meta_cid)
+
+        # 2. Codex CLI
+        codex_tid = "019c0000-1111-2222-3333-444455556666"
+        codex_dir = home_dir / ".codex" / "sessions" / "2026" / "12" / "01"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        codex_tr = codex_dir / f"rollout-2026-12-01T08-00-00-{codex_tid}.jsonl"
+        _write(codex_tr, [{"type": "session_meta", "payload": {"id": codex_tid}}])
+        self.assertIn(home_dir / ".codex" / "sessions", allowed_transcript_roots())
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": codex_tid}, clear=False):
+            os.environ.pop("LAB_TRANSCRIPT_PATH", None)
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            os.environ.pop("ANTIGRAVITY_SOURCE_METADATA", None)
+            self.assertEqual(codex_transcript_from_env(), codex_tr)
+            self.assertEqual(find_session_transcript(), codex_tr)
+            self.assertEqual(resolve_session_id(), codex_tid)
+
+        # 3. Claude Code fallback na find_vault_root(), gdy cwd nie pasuje
+        cc_sid = "cc-sess-777"
+        encoded_vault = _re.sub(r"[^A-Za-z0-9]", "-", str(self.tmp.resolve()))
+        cc_tr = home_dir / ".claude" / "projects" / encoded_vault / f"{cc_sid}.jsonl"
+        cc_tr.parent.mkdir(parents=True, exist_ok=True)
+        _write(cc_tr, [{"type": "user", "message": {"role": "user", "content": "hi"}}])
+        other_cwd = self.tmp / "subdir"
+        other_cwd.mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": cc_sid, "VAULT_ROOT": str(self.tmp)}, clear=False):
+            with patch("pathlib.Path.cwd", return_value=other_cwd):
+                self.assertEqual(claude_code_transcript_from_env(), cc_tr)
+
+        # 4. resolve_session_id z samej ścieżki transkryptu Antigravity (nie zwraca 'transcript')
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_session_id(meta_tr), meta_cid)
+            self.assertEqual(resolve_session_id(cc_tr), cc_sid)
+
+
+class TestEvalSkillsReport(unittest.TestCase):
+    """Testy ewaluacji skilli (--eval-skills) w PR-023 Etap 2 / Gate 5."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.db_path = self.tmp / "test_master.db"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _create_legacy_db_without_session_id(self) -> Path:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            """
+            CREATE TABLE subagent_dispatches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dispatch_time TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                tokens_used INTEGER,
+                status TEXT NOT NULL,
+                summary_excerpt TEXT,
+                note TEXT,
+                skill_used TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO subagent_dispatches (dispatch_time, agent_name, task_type, tokens_used, status, summary_excerpt, skill_used) "
+            "VALUES ('2026-12-01T10:00:00Z', 'Maks', 'code', 100, 'accepted', 'ok', 'none')"
+        )
+        conn.commit()
+        conn.close()
+        return self.db_path
+
+    def _create_full_db(self, rows: list) -> Path:
+        init_master_db(self.db_path)
+        conn = get_master_db_connection(self.db_path)
+        try:
+            for r in rows:
+                conn.execute(
+                    """
+                    INSERT INTO subagent_dispatches
+                    (dispatch_time, agent_name, task_type, tokens_used, status, summary_excerpt, note, skill_used, session_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    r,
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.db_path
+
+    def test_legacy_db_without_session_id_returns_empty_report(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        db = self._create_legacy_db_without_session_id()
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        self.assertEqual(report["total_dispatches"], 0)
+        self.assertEqual(report["skills"], [])
+
+    def test_from_date_filters_earlier_records(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        db = self._create_full_db([
+            ("2026-11-30T23:59:59Z", "Maks", "code", 100, "accepted", "ok", None, "none", "sess-1"),
+            ("2026-11-30T23:59:59Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", "Quality Gate: PASS", "none", "sess-1"),
+            ("2026-12-01T00:00:00Z", "Maks", "code", 200, "accepted", "ok", None, "lab-python-architecture", "sess-2"),
+            ("2026-12-01T00:05:00Z", "Ada", "audit", 50, "accepted", "Quality Gate: PASS", "Quality Gate: PASS", "none", "sess-2"),
+        ])
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        self.assertEqual(report["total_dispatches"], 1)
+        self.assertEqual(len(report["skills"]), 1)
+        self.assertEqual(report["skills"][0]["skill_used"], "lab-python-architecture")
+
+    def test_sequential_nm_pairing_in_single_session(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        db = self._create_full_db([
+            # Wywołanie 1 (Maks/code) -> audyt Ady 1 (PASS)
+            ("2026-12-01T08:00:00Z", "Maks", "code", 100, "accepted", "ok", None, "skill-a", "sess-nm"),
+            ("2026-12-01T08:01:00Z", "Ada", "audit", 40, "accepted", "Quality Gate: PASS", None, "none", "sess-nm"),
+            # Wywołanie 2 (Maks/code) -> brak audytu przed kolejnym Maks/code -> no_audit
+            ("2026-12-01T08:02:00Z", "Maks", "code", 120, "accepted", "ok", None, "skill-a", "sess-nm"),
+            # Wywołanie 3 (Maks/code) -> audyt Ady 2 (FAIL)
+            ("2026-12-01T08:03:00Z", "Maks", "code", 140, "accepted", "ok", None, "skill-a", "sess-nm"),
+            ("2026-12-01T08:04:00Z", "Ada", "audit", 45, "accepted", "Quality Gate: FAIL", None, "none", "sess-nm"),
+        ])
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        self.assertEqual(report["total_dispatches"], 3)
+        entry = report["skills"][0]
+        self.assertEqual(entry["N"], 3)
+        self.assertEqual(entry["pass_count"], 1)
+        self.assertEqual(entry["fail_count"], 1)
+        self.assertEqual(entry["no_audit"], 1)
+        self.assertEqual(entry["pass_rate"], 50.0)
+
+    def test_summary_excerpt_overrides_conflicting_note_id530(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        db = self._create_full_db([
+            ("2026-12-01T09:00:00Z", "Maks", "code", 150, "accepted", "ok", None, "skill-530", "sess-530"),
+            (
+                "2026-12-01T09:05:00Z",
+                "Ada",
+                "audit",
+                60,
+                "accepted",
+                "Fakty: wykryto błąd.\nWnioski: blokada.\nQuality Gate: FAIL",
+                "Quality Gate: PASS",
+                "none",
+                "sess-530",
+            ),
+        ])
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        entry = report["skills"][0]
+        self.assertEqual(entry["pass_count"], 0)
+        self.assertEqual(entry["fail_count"], 1)
+        self.assertEqual(entry["pass_rate"], 0.0)
+
+    def test_partial_null_tokens_mean_median_and_coverage(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        db = self._create_full_db([
+            ("2026-12-01T10:00:00Z", "Maks", "code", 100, "accepted", "ok", None, "skill-tok", "s1"),
+            ("2026-12-01T10:01:00Z", "Maks", "code", None, "rejected", "err", None, "skill-tok", "s2"),
+            ("2026-12-01T10:02:00Z", "Maks", "code", 400, "accepted", "ok", None, "skill-tok", "s3"),
+            ("2026-12-01T10:03:00Z", "Maks", "code", 200, "accepted", "ok", None, "skill-tok", "s4"),
+        ])
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        entry = report["skills"][0]
+        self.assertEqual(entry["N"], 4)
+        self.assertEqual(entry["accepted"], 3)
+        self.assertEqual(entry["rejected"], 1)
+        self.assertAlmostEqual(entry["avg_tokens"], 233.3, places=1)
+        self.assertEqual(entry["median_tokens"], 200.0)
+        self.assertEqual(entry["tokens_coverage"], "3/4")
+
+    def test_promotion_status_small_sample_vs_control_comparison(self):
+        from lab_core.subagents import evaluate_skills_report
+
+        rows = []
+        # Grupa kontrolna 'none': 5 wywołań, 3 PASS, 2 FAIL -> 60.0%
+        for i in range(5):
+            sid = f"sn-{i}"
+            verdict = "PASS" if i < 3 else "FAIL"
+            rows.append(("2026-12-01T11:00:00Z", "Maks", "code", 100, "accepted", "ok", None, "none", sid))
+            rows.append(("2026-12-01T11:01:00Z", "Ada", "audit", 30, "accepted", f"Quality Gate: {verdict}", None, "none", sid))
+        # Skill A: N=4 (< 5) -> za mało danych
+        for i in range(4):
+            sid = f"sa-{i}"
+            rows.append(("2026-12-01T11:10:00Z", "Maks", "code", 90, "accepted", "ok", None, "skill-small", sid))
+            rows.append(("2026-12-01T11:11:00Z", "Ada", "audit", 30, "accepted", "Quality Gate: PASS", None, "none", sid))
+        # Skill B: N=5, 4 PASS, 1 FAIL -> 80.0% > 60.0%
+        for i in range(5):
+            sid = f"sb-{i}"
+            verdict = "PASS" if i < 4 else "FAIL"
+            rows.append(("2026-12-01T11:20:00Z", "Maks", "code", 95, "accepted", "ok", None, "skill-better", sid))
+            rows.append(("2026-12-01T11:21:00Z", "Ada", "audit", 30, "accepted", f"Quality Gate: {verdict}", None, "none", sid))
+
+        db = self._create_full_db(rows)
+        report = evaluate_skills_report(db_path=db, from_date="2026-12-01")
+        by_skill = {item["skill_used"]: item for item in report["skills"]}
+        self.assertEqual(by_skill["skill-small"]["status"], "za mało danych")
+        self.assertIn("lepszy", by_skill["skill-better"]["status"])
+        self.assertEqual(by_skill["none"]["status"], "grupa kontrolna")
+
+    def test_cli_eval_skills_json_without_agent_or_type(self):
+        import io
+        from contextlib import redirect_stdout
+        from lab_core.subagents import main as subagents_main
+
+        db = self._create_full_db([
+            ("2026-12-01T12:00:00Z", "Maks", "code", 110, "accepted", "ok", None, "none", "s-cli"),
+            ("2026-12-01T12:01:00Z", "Ada", "audit", 35, "accepted", "Quality Gate: PASS", None, "none", "s-cli"),
+        ])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = subagents_main(["--eval-skills", "--from", "2026-12-01", "--json", "--db-path", str(db)])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["total_dispatches"], 1)
+        self.assertEqual(parsed["skills"][0]["pass_rate"], 100.0)
 
 
 if __name__ == "__main__":

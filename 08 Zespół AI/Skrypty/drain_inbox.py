@@ -10,7 +10,7 @@ Odpowiada za:
 1. Listowanie zawartości Skrzynki (01 Skrzynka) z wyłączeniem _archiwum i plików ukrytych.
 2. Archiwizację plików do '01 Skrzynka/_archiwum/YYYY-MM/'.
 3. Deterministyczne odnotowanie zrzuconych elementów w kanonicznym Dzienniku Dnia
-   w Warsztacie (bez zanieczyszczania kokpitu Dashboard LAB.md ani Agendy Roboczej).
+   w Warsztacie (bez zanieczyszczania Agendy Roboczej).
 4. Obsługę trybu --dry-run oraz --json dla automatyzacji agentowych.
 """
 
@@ -655,13 +655,6 @@ tags:
 
         # Pobierz zaktualizowaną listę po drenażu
         remaining_items = self.list_items() if (archived and not dry_run) else items
-
-        if archived and not dry_run:
-            try:
-                from lab_core.dashboards import DashboardBuilder
-                DashboardBuilder(vault_root=self.vault_root).write_dashboard()
-            except Exception:
-                pass
 
         status = "ok" if len(remaining_items) == 0 else "pending"
 

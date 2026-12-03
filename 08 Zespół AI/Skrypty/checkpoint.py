@@ -871,13 +871,6 @@ def main() -> int:
     else:
         print(render_terminal_receipt(receipt))
 
-    if not args.dry_run:
-        try:
-            from lab_core.dashboards import DashboardBuilder
-            DashboardBuilder(vault_root=cp.vault_root).write_dashboard()
-        except Exception:
-            pass
-
     return 0
 
 

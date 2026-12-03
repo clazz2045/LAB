@@ -1024,6 +1024,52 @@ class TestSessionDelegationDiscipline(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_session_delegation_discipline_isolates_by_session_id(self):
+        from lab_core.schema import log_subagent_dispatch
+
+        tmp, vault, _ = self._setup_session_vault()
+        try:
+            cfg = ConfigManager(vault_root=vault)
+            db_path = vault / cfg.get_room_by_role("sqlite-relational").path / "lab_master.db"
+            script_file = vault / "08 Zespół AI" / "Skrypty" / "lab_core" / "other_sess.py"
+            script_file.parent.mkdir(parents=True, exist_ok=True)
+            script_file.write_text("# changed in other session\n", encoding="utf-8")
+
+            # Bieżąca sesja nie ma żadnych modyfikacji ani dispatchy
+            self._write_transcript(
+                tmp,
+                [
+                    {"step_index": 0, "source": "USER_EXPLICIT", "content": "Rozmowa"},
+                    {"step_index": 1, "source": "MODEL", "content": "Odpowiedź"},
+                ],
+                conv_id="main-cur-session",
+                set_env=True,
+            )
+
+            # Inna sesja zmodyfikowała kod przez subagenta bez audytu Ady
+            other_sub = "sub-other-999"
+            self._write_transcript(
+                tmp,
+                [
+                    {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] sender=other-session content=Edit"},
+                    {"step_index": 1, "source": "MODEL", "tool_calls": [{"name": "edit_file", "args": {"Path": str(script_file)}}]},
+                ],
+                conv_id=other_sub,
+                set_env=False,
+            )
+            log_subagent_dispatch(
+                db_path, "Maks", "code", "accepted", 300, GOOD,
+                subagent_id=other_sub, session_id="other-session",
+            )
+
+            ctx = QualityContext(vault_root=vault, config=cfg)
+            SubagentsPolicyInspector().inspect(ctx)
+            errors = [f for f in ctx.findings if f.level == "error"]
+            self.assertEqual(errors, [], errors)
+            self.assertFalse(ctx.stats.get("pending_audit_gate"))
+        finally:
+            shutil.rmtree(tmp)
+
 
 class TestDispatchGuard(unittest.TestCase):
     def test_blocks_cross_domain_dispatches(self):

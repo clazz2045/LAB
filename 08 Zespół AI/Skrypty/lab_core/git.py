@@ -200,7 +200,7 @@ LAB/
 ├── docs/                    # Podręcznik AI, Use Cases (PDF) oraz Karta Startowa LAB
 ├── .obsidian/               # Lekka konfiguracja Obsidiana (app.json, appearance.json, hotkeys.json, snippets/)
 ├── 01 Skrzynka/             # Bufor wejściowy (drain-to-zero, .gitkeep)
-├── 02 Warsztat/             # Stół roboczy dnia, Agenda Robocza i Dashboard LAB (.gitkeep)
+├── 02 Warsztat/             # Stół roboczy dnia i Agenda Robocza (.gitkeep)
 ├── 03 Projekty/             # Aktywne projekty o zamkniętym horyzoncie (.gitkeep)
 ├── 04 Operacje/             # Ciągłe operacje, rutyny i utrzymanie (.gitkeep)
 ├── 05 Baza Wiedzy/          # Synteza wiedzy (sieć połączonych notatek, mapy tematów, .gitkeep)

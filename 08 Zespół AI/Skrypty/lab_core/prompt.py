@@ -212,16 +212,10 @@ def main(args: Optional[List[str]] = None) -> int:
     nr = parsed_args.session_number or generator.get_next_session_number(dt)
     prompt = generator.generate_prompt(target_date=dt, session_number=nr)
 
-    # Ciche odświeżenie Warsztatu (rolowanie agendy i regeneracja dashboardu)
+    # Ciche odświeżenie Warsztatu (rolowanie agendy)
     try:
         from rollover_agenda import AgendaRollover
         AgendaRollover(vault_root=generator.vault_root).run_rollover(target_date=dt)
-    except Exception:
-        pass
-
-    try:
-        from build_lab_dashboard import DashboardBuilder
-        DashboardBuilder(vault_root=generator.vault_root).write_dashboard()
     except Exception:
         pass
 

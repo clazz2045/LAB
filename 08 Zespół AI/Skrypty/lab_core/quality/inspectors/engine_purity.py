@@ -38,7 +38,7 @@ class EnginePurityInspector(QualityInspector):
 
         code_layout = getattr(ctx.config, "code_layout", None)
         canonical_engine_rel = getattr(code_layout, "canonical_engine", f"{aiteam_room_path}/Skrypty")
-        workshop_tools_rel = getattr(code_layout, "workshop_tools", "02 Warsztat/Skrypty").rstrip("/")
+        projects_pattern = getattr(code_layout, "projects_pattern", "03 Projekty/{project_id}/**")
 
         scripts_dir = ctx.vault_root / canonical_engine_rel
         if not scripts_dir.is_dir():
@@ -75,7 +75,7 @@ class EnginePurityInspector(QualityInspector):
                         path=rel_vault,
                         message=(
                             f"Wykryto niekanoniczny plik w jądrze: {norm_rel_engine}. "
-                            f"Przenieś go do '{workshop_tools_rel}/'."
+                            f"Przenieś go do '{projects_pattern}' (strefa projektów) lub usuń."
                         ),
                     )
 

@@ -17,6 +17,7 @@ from .rooms import RoomsInspector
 from .skills import SkillsInspector
 from .subagents import SubagentsPolicyInspector
 from .workshop import WorkshopAndThoughtsInspector
+from .zero_pip import ZeroPipInspector
 
 __all__ = [
     "RoomsInspector",
@@ -32,4 +33,5 @@ __all__ = [
     "PortabilityInspector",
     "EnginePurityInspector",
     "SkillsInspector",
+    "ZeroPipInspector",
 ]

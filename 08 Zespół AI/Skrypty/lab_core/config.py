@@ -71,9 +71,8 @@ class StorageConfig:
 
 @dataclass(frozen=True)
 class CodeLayoutConfig:
-    """Konfiguracja 3-strefowego standardu lokalizacji skryptów (jądro / warsztat / projekty)."""
+    """Konfiguracja 2-strefowego standardu lokalizacji skryptów (jądro / projekty)."""
     canonical_engine: str = "08 Zespół AI/Skrypty"
-    workshop_tools: str = "02 Warsztat/Skrypty"
     projects_pattern: str = "03 Projekty/{project_id}/**"
 
 
@@ -310,7 +309,6 @@ class ConfigManager:
         if isinstance(layout_dict, dict):
             self.code_layout = CodeLayoutConfig(
                 canonical_engine=str(layout_dict.get("canonical_engine", "08 Zespół AI/Skrypty")).strip() or "08 Zespół AI/Skrypty",
-                workshop_tools=str(layout_dict.get("workshop_tools", "02 Warsztat/Skrypty")).strip() or "02 Warsztat/Skrypty",
                 projects_pattern=str(layout_dict.get("projects_pattern", "03 Projekty/{project_id}/**")).strip() or "03 Projekty/{project_id}/**",
             )
         else:
@@ -704,10 +702,10 @@ class ConfigManager:
             active_agendas = sorted([f for f in ws_dir.glob("*– Agenda Robocza.md") if f.is_file()], key=lambda x: x.name, reverse=True) if ws_dir.is_dir() else []
             if active_agendas:
                 ws_p = Path(ws_room.path) / active_agendas[0].name
-            else:
-                ws_file = ws_room.entry_file or "Dashboard LAB.md"
-                ws_p = Path(ws_room.path) / ws_file
-            files.append((self.vault_root / ws_p) if absolute else ws_p)
+                files.append((self.vault_root / ws_p) if absolute else ws_p)
+            elif ws_room.entry_file:
+                ws_p = Path(ws_room.path) / ws_room.entry_file
+                files.append((self.vault_root / ws_p) if absolute else ws_p)
 
             # Pokój Projekty (rola active-projects lub kod 03)
             try:

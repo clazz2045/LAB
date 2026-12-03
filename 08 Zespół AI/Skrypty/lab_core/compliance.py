@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from lab_core.env import EnvironmentError as LabEnvError, find_vault_root
+
 sys.dont_write_bytecode = True
 
 MAX_READS_BEFORE_INVOKE = 3
@@ -209,10 +211,45 @@ def check_session_compliance(transcript_path: Path) -> Dict[str, Any]:
     return report
 
 
+def _is_safe_session_id(sid: str) -> bool:
+    """Sprawdza, czy identyfikator sesji nie zawiera znaków trawersowania ścieżki."""
+    return bool(sid) and "/" not in sid and "\\" not in sid and ".." not in sid
+
+
+def _conversation_id_from_metadata() -> str:
+    """Odczytuje conversationId z zmiennej ANTIGRAVITY_SOURCE_METADATA (JSON)."""
+    raw = os.environ.get("ANTIGRAVITY_SOURCE_METADATA", "").strip()
+    if not raw:
+        return ""
+    try:
+        meta = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    tool_meta = meta.get("tool")
+    cid = ""
+    if isinstance(tool_meta, dict):
+        cid = str(tool_meta.get("conversationId") or "").strip()
+    if not cid:
+        cid = str(meta.get("conversationId") or "").strip()
+    return cid if _is_safe_session_id(cid) else ""
+
+
 def allowed_transcript_roots() -> Tuple[Path, ...]:
-    """Katalogi, w których wolno czytać transkrypty: Claude Code (~/.claude/projects) i Antigravity (brain/)."""
+    """Katalogi, w których wolno czytać transkrypty: Claude Code, Antigravity (brain/) i Codex CLI."""
     home = Path.home()
-    return (home / ".claude" / "projects", home / ".gemini" / "antigravity" / "brain")
+    roots: List[Path] = [
+        home / ".claude" / "projects",
+        home / ".gemini" / "antigravity" / "brain",
+        home / ".codex" / "sessions",
+    ]
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if codex_home:
+        cand = Path(codex_home).expanduser() / "sessions"
+        if cand not in roots:
+            roots.append(cand)
+    return tuple(roots)
 
 
 def transcript_path_rejection(path: Path) -> Optional[str]:
@@ -222,8 +259,11 @@ def transcript_path_rejection(path: Path) -> Optional[str]:
     except (OSError, RuntimeError) as exc:
         return f"nie można rozwiązać ścieżki ({exc})"
     for root in allowed_transcript_roots():
-        if real.is_relative_to(root.resolve()):
-            return None
+        try:
+            if real.is_relative_to(root.resolve()):
+                return None
+        except OSError:
+            continue
     roots = ", ".join(str(r) for r in allowed_transcript_roots())
     return f"ścieżka {real} leży poza dozwolonymi katalogami transkryptów ({roots})"
 
@@ -242,36 +282,92 @@ def missing_transcript_report(reason: str = "Brak ścieżki transkryptu sesji g�
 
 
 def session_transcript_from_harness(brain_dir: Optional[Path] = None) -> Optional[Path]:
-    """Transkrypt bieżącej sesji wg ANTIGRAVITY_CONVERSATION_ID (zmienna ustawiana przez harness)."""
+    """Transkrypt bieżącej sesji wg ANTIGRAVITY_CONVERSATION_ID lub ANTIGRAVITY_SOURCE_METADATA."""
     cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
-    if not cid or "/" in cid or ".." in cid:
+    if not _is_safe_session_id(cid):
+        cid = _conversation_id_from_metadata()
+    if not _is_safe_session_id(cid):
         return None
     base = Path(brain_dir).expanduser().resolve() if brain_dir else (Path.home() / ".gemini" / "antigravity" / "brain")
     cand = base / cid / ".system_generated" / "logs" / "transcript.jsonl"
-    if cand.is_file() and os.access(cand, os.R_OK):
-        return cand
+    try:
+        if cand.is_file() and os.access(cand, os.R_OK):
+            return cand
+    except OSError:
+        return None
     return None
 
 
 def claude_code_transcript_from_env(project_dir: Optional[Path] = None, home_dir: Optional[Path] = None) -> Optional[Path]:
     """Transkrypt Claude Code: ~/.claude/projects/<zakodowany-katalog>/<CLAUDE_CODE_SESSION_ID>.jsonl.
 
-    Tylko wskazany plik (bez przeszukiwania dysku). Zakodowany katalog: każdy znak spoza [A-Za-z0-9] -> '-'.
+    Sprawdza katalog roboczy (lub jawny project_dir), a gdy ten nie pasuje — fallback na find_vault_root().
     """
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+    if not _is_safe_session_id(sid):
         return None
-    proj = Path(project_dir).expanduser().resolve() if project_dir else Path.cwd().resolve()
-    encoded = re.sub(r"[^A-Za-z0-9]", "-", str(proj))
     base = Path(home_dir).expanduser() if home_dir else Path.home()
-    cand = base / ".claude" / "projects" / encoded / f"{sid}.jsonl"
-    if cand.is_file() and os.access(cand, os.R_OK):
-        return cand
+    candidates: List[Path] = []
+    if project_dir is not None:
+        candidates.append(Path(project_dir).expanduser().resolve())
+    else:
+        cwd_res = Path.cwd().resolve()
+        candidates.append(cwd_res)
+        try:
+            vault_res = find_vault_root().resolve()
+            if vault_res != cwd_res:
+                candidates.append(vault_res)
+        except LabEnvError:
+            pass
+    for proj in candidates:
+        encoded = re.sub(r"[^A-Za-z0-9]", "-", str(proj))
+        cand = base / ".claude" / "projects" / encoded / f"{sid}.jsonl"
+        try:
+            if cand.is_file() and os.access(cand, os.R_OK):
+                return cand
+        except OSError:
+            continue
     return None
 
 
+def codex_transcript_from_env(sessions_dir: Optional[Path] = None, home_dir: Optional[Path] = None) -> Optional[Path]:
+    """Transkrypt OpenAI Codex CLI: ~/.codex/sessions/**/rollout-*<CODEX_THREAD_ID>*.jsonl."""
+    tid = os.environ.get("CODEX_THREAD_ID", "").strip()
+    if not _is_safe_session_id(tid):
+        return None
+    bases: List[Path] = []
+    if sessions_dir is not None:
+        bases.append(Path(sessions_dir).expanduser().resolve())
+    else:
+        codex_home = os.environ.get("CODEX_HOME", "").strip()
+        if codex_home:
+            bases.append(Path(codex_home).expanduser() / "sessions")
+        base_home = Path(home_dir).expanduser() if home_dir else Path.home()
+        default_sessions = base_home / ".codex" / "sessions"
+        if default_sessions not in bases:
+            bases.append(default_sessions)
+
+    matches: List[Tuple[float, Path]] = []
+    for base in bases:
+        try:
+            if not base.is_dir():
+                continue
+            for p in base.rglob("rollout-*.jsonl"):
+                try:
+                    if tid in p.name and p.is_file() and os.access(p, os.R_OK):
+                        matches.append((p.stat().st_mtime, p))
+                except (PermissionError, OSError):
+                    continue
+        except (PermissionError, OSError):
+            continue
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
 def find_session_transcript() -> Optional[Path]:
-    """Transkrypt sesji głównej: LAB_TRANSCRIPT_PATH, potem CLAUDE_CODE_SESSION_ID, potem sesja harnessu.
+    """Transkrypt sesji głównej: LAB_TRANSCRIPT_PATH, Claude Code, Codex CLI, potem sesja harnessu.
 
     Bez zgadywania 'najnowszego'. Jawnie wskazany LAB_TRANSCRIPT_PATH, który nie istnieje, daje None (fail-closed).
     """
@@ -282,13 +378,47 @@ def find_session_transcript() -> Optional[Path]:
         if rejection is not None:
             print(f"[compliance] LAB_TRANSCRIPT_PATH odrzucony: {rejection}", file=sys.stderr)
             return None
-        if p.is_file() and os.access(p, os.R_OK):
-            return p
+        try:
+            if p.is_file() and os.access(p, os.R_OK):
+                return p
+        except OSError:
+            return None
         return None
     cc = claude_code_transcript_from_env()
     if cc is not None:
         return cc
+    codex = codex_transcript_from_env()
+    if codex is not None:
+        return codex
     return session_transcript_from_harness()
+
+
+def _session_id_from_transcript_path(path: Path) -> str:
+    """Wyprowadza identyfikator sesji ze ścieżki transkryptu."""
+    p = Path(path)
+    if p.name in ("transcript.jsonl", "transcript_full.jsonl") and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
+        cid = p.parent.parent.parent.name.strip()
+        if _is_safe_session_id(cid):
+            return cid
+    stem = p.stem.strip()
+    return stem if _is_safe_session_id(stem) else ""
+
+
+def resolve_session_id(transcript_path: Optional[Path] = None) -> str:
+    """Deterministycznie zwraca ID bieżącej sesji (env harnessu / Codex / stem transkryptu)."""
+    cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if _is_safe_session_id(cid):
+        return cid
+    meta_cid = _conversation_id_from_metadata()
+    if meta_cid:
+        return meta_cid
+    codex_tid = os.environ.get("CODEX_THREAD_ID", "").strip()
+    if _is_safe_session_id(codex_tid):
+        return codex_tid
+    tp = Path(transcript_path) if transcript_path is not None else find_session_transcript()
+    if tp is not None:
+        return _session_id_from_transcript_path(tp)
+    return ""
 
 
 def main(argv: Optional[List[str]] = None) -> int:
