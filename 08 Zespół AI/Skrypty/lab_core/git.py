@@ -108,6 +108,12 @@ lab.config.toml
 .venv/
 env/
 venv/
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+.codex/auth.json
 """
 
 LICENSE_CONTENT = """MIT License

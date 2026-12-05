@@ -93,6 +93,12 @@ __pycache__/
 .venv/
 env/
 venv/
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+.codex/auth.json
 """
 
 

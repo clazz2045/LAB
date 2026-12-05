@@ -144,6 +144,20 @@ DENY_REASON_WRITE = (
     "BLOKADA REGUŁY 8: Koordynator nie ma prawa edytować plików produkcyjnych, kodu ani bazy wiedzy w sesji głównej."
 )
 
+DENY_REASON_SENSITIVE_PATH = (
+    "BLOKADA BEZPIECZEŃSTWA: Dostęp do ścieżek i plików wrażliwych "
+    "(.env, klucze .pem/.key, ~/.ssh, ~/.aws, ~/.netrc, ~/.config/gh, rclone.conf) jest zabroniony."
+)
+
+SENSITIVE_ENV_ALLOWLIST = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
+
+SENSITIVE_SUFFIXES = (".pem", ".key")
+SENSITIVE_SHELL_SPLIT_RE = re.compile(r"""[\s"'`(),;=<>&|]+""")
+
 DENY_REASON_RECON = (
     "BLOKADA REGUŁY 8: Koordynator ma zakaz przeszukiwania repozytorium w sesji głównej. "
     "Oddeleguj zadanie do Klary."
@@ -720,6 +734,89 @@ def extract_event_data(payload: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Op
     return tool_name, tool_args, transcript_path
 
 
+def _is_sensitive_target(raw_token: str) -> bool:
+    """Sprawdza, czy pojedyncza ścieżka lub token wskazuje na zasób wrażliwy."""
+    tok = raw_token.strip().strip("'\"")
+    if not tok:
+        return False
+
+    norm = tok.replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+
+    if ".ssh" in parts or ".aws" in parts or ".netrc" in parts:
+        return True
+
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".config" and parts[idx + 1] in ("gh", "rclone"):
+            return True
+
+    basename = parts[-1]
+    if basename == "rclone.conf" or basename == ".env":
+        return True
+    if basename.startswith(".env.") and basename not in SENSITIVE_ENV_ALLOWLIST:
+        return True
+    if any(basename.endswith(ext) for ext in SENSITIVE_SUFFIXES):
+        return True
+
+    return False
+
+
+def is_sensitive_path_access(tool_name: str, tool_args: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Weryfikuje, czy wywołanie narzędzia odwołuje się do ścieżki lub pliku wrażliwego."""
+    if not isinstance(tool_args, dict):
+        return False, None
+
+    tool_lower = tool_name.lower().strip()
+
+    if tool_lower in READ_TOOLS or tool_lower in WRITE_TOOLS:
+        raw_path = str(
+            tool_args.get("Path")
+            or tool_args.get("path")
+            or tool_args.get("file_path")
+            or tool_args.get("FilePath")
+            or tool_args.get("TargetFile")
+            or tool_args.get("target_file")
+            or ""
+        )
+        patch_text = (
+            str(tool_args.get("patch") or tool_args.get("input") or tool_args.get("diff") or "")
+            if tool_lower in WRITE_TOOLS
+            else ""
+        )
+        targets = ([raw_path] if raw_path else []) + (_extract_patch_paths(patch_text) if patch_text else [])
+        if any(_is_sensitive_target(t) for t in targets):
+            return True, DENY_REASON_SENSITIVE_PATH
+        return False, None
+
+    if tool_lower in SHELL_TOOLS:
+        raw_cmd = (
+            tool_args.get("CommandLine")
+            or tool_args.get("command")
+            or tool_args.get("command_line")
+            or tool_args.get("cmd")
+            or ""
+        )
+        cmd_str = " ".join(str(x) for x in raw_cmd) if isinstance(raw_cmd, list) else str(raw_cmd)
+        if not cmd_str.strip():
+            return False, None
+
+        candidates: List[str] = []
+        try:
+            s = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
+            s.whitespace_split = True
+            candidates.extend(list(s))
+        except ValueError:
+            pass
+        candidates.extend(t for t in SENSITIVE_SHELL_SPLIT_RE.split(cmd_str) if t)
+
+        if any(_is_sensitive_target(tok) for tok in candidates):
+            return True, DENY_REASON_SENSITIVE_PATH
+
+    return False, None
+
+
 def evaluate_pre_tool(
     payload: Dict[str, Any],
     vault_root: Optional[Path] = None,
@@ -728,6 +825,11 @@ def evaluate_pre_tool(
     """Główny silnik ewaluacji PreToolUse."""
     tool_name, tool_args, transcript_path = extract_event_data(payload)
     tool_name_lower = tool_name.lower().strip()
+
+    # KROK 0: Twarda ochrona ścieżek wrażliwych (obowiązuje Koordynatora i wszystkich subagentów)
+    sensitive, sensitive_reason = is_sensitive_path_access(tool_name_lower, tool_args)
+    if sensitive:
+        return {"decision": "deny", "reason": sensitive_reason or DENY_REASON_SENSITIVE_PATH}
 
     # KROK 1: Szybka ścieżka dla subagentów (Fast-Path Allow <2 ms)
     if is_subagent_session(transcript_path):

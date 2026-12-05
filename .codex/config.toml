@@ -1,0 +1,5 @@
+[feedback]
+enabled = false
+
+[shell_environment_policy]
+inherit = "core"

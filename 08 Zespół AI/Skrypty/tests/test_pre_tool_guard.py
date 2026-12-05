@@ -44,6 +44,7 @@ from lab_core.pre_tool_guard import (
     is_allowed_coordinator_subagent,
     is_allowed_coordinator_write,
     is_in_projects_or_operations,
+    is_sensitive_path_access,
     is_subagent_session,
     main,
     normalize_target_path,
@@ -836,6 +837,138 @@ class TestHooksJsonConfig(unittest.TestCase):
             }),
         }, vault_root=vault_root)
         self.assertEqual(res_patch_agenda["decision"], "allow")
+
+
+class TestSensitivePathGuard(unittest.TestCase):
+    """Testy twardej blokady ścieżek wrażliwych (działa przed Fast-Path subagentów)."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="lab_sensitive_guard_"))
+        logs_dir = self.temp_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        self.subagent_transcript = logs_dir / "transcript.jsonl"
+        line0 = {
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "content": "[Message] timestamp=2026-12-05 sender=parent-1234 content=Zadanie",
+        }
+        self.subagent_transcript.write_text(json.dumps(line0) + "\n", encoding="utf-8")
+
+        self.coord_transcript = self.temp_dir / "coord_transcript.jsonl"
+        self.coord_transcript.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "Start"}) + "\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_subagent_blocked_on_sensitive_file_reads_and_writes(self) -> None:
+        sensitive_paths = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "08 Zespół AI/.env",
+            "~/.ssh/id_rsa",
+            "/Users/" + "tester/.ssh/config",
+            "~/.aws/credentials",
+            "/home/" + "tester/.aws/config",
+            "~/.netrc",
+            "/Users/" + "tester/.netrc",
+            "~/.config/gh/hosts.yml",
+            "/Users/" + "tester/.config/gh/config.yml",
+            "~/.config/rclone/rclone.conf",
+            "backup/rclone.conf",
+            "certs/server.pem",
+            "secrets/private.key",
+        ]
+        for path_str in sensitive_paths:
+            for tool_name in ("read_file", "write_file", "edit_file"):
+                res = evaluate_pre_tool({
+                    "toolCall": {"name": tool_name, "args": {"Path": path_str}},
+                    "transcriptPath": str(self.subagent_transcript),
+                })
+                self.assertEqual(res.get("decision"), "deny", f"Powinien zablokować {tool_name} dla {path_str}")
+                self.assertIn("wrażliw", res.get("reason", "").lower())
+
+    def test_subagent_blocked_on_sensitive_shell_commands(self) -> None:
+        sensitive_cmds = [
+            "cat ~/.ssh/id_rsa",
+            "head -n 20 .env",
+            "grep SECRET .env.production",
+            "cat ~/.aws/credentials",
+            "cat ~/.netrc",
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.config/rclone/rclone.conf",
+            "cat rclone.conf",
+            "openssl x509 -in certs/server.pem -text",
+            "chmod 600 keys/deploy.key",
+            "python3 -c \"print(open('.env').read())\"",
+            "bash -c 'cat ~/.ssh/id_ed25519'",
+        ]
+        for cmd in sensitive_cmds:
+            res = evaluate_pre_tool({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "transcriptPath": str(self.subagent_transcript),
+            })
+            self.assertEqual(res.get("decision"), "deny", f"Powinien zablokować polecenie: {cmd}")
+            self.assertIn("wrażliw", res.get("reason", "").lower())
+
+    def test_coordinator_also_blocked_on_sensitive_paths(self) -> None:
+        res_read = evaluate_pre_tool({
+            "toolCall": {"name": "read_file", "args": {"Path": ".env"}},
+            "transcriptPath": str(self.coord_transcript),
+        })
+        self.assertEqual(res_read.get("decision"), "deny")
+        self.assertIn("wrażliw", res_read.get("reason", "").lower())
+
+        res_cmd = evaluate_pre_tool({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.ssh/id_rsa"}},
+            "transcriptPath": str(self.coord_transcript),
+        })
+        self.assertEqual(res_cmd.get("decision"), "deny")
+        self.assertIn("wrażliw", res_cmd.get("reason", "").lower())
+
+    def test_no_false_positives_on_normal_files_and_commands(self) -> None:
+        safe_paths = [
+            "08 Zespół AI/Skrypty/lab_core/telemetry.py",
+            "08 Zespół AI/Skrypty/monkey.py",
+            ".env.example",
+            "05 Baza Wiedzy/keyboard_shortcuts.md",
+            "08 Zespół AI/Skrypty/key_manager.py",
+            "08 Zespół AI/Skrypty/pem_parser.py",
+        ]
+        for path_str in safe_paths:
+            res = evaluate_pre_tool({
+                "toolCall": {"name": "read_file", "args": {"Path": path_str}},
+                "transcriptPath": str(self.subagent_transcript),
+            })
+            self.assertEqual(res.get("decision"), "allow", f"Fałszywy alarm dla ścieżki: {path_str}")
+
+        safe_cmds = [
+            'python3 "08 Zespół AI/Skrypty/check_quality.py" --summary',
+            "python3 -W ignore::RuntimeWarning:runpy -m lab_core.telemetry --statusline",
+            "cat 08 Zespół AI/Skrypty/monkey.py",
+            "ls -la 08 Zespół AI/Skrypty/lab_core",
+        ]
+        for cmd in safe_cmds:
+            res = evaluate_pre_tool({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "transcriptPath": str(self.subagent_transcript),
+            })
+            self.assertEqual(res.get("decision"), "allow", f"Fałszywy alarm dla polecenia: {cmd}")
+
+    def test_direct_is_sensitive_path_access_helper(self) -> None:
+        blocked, reason = is_sensitive_path_access("read_file", {"Path": "~/.ssh/id_rsa"})
+        self.assertTrue(blocked)
+        self.assertIsNotNone(reason)
+
+        safe, reason_ok = is_sensitive_path_access(
+            "read_file", {"Path": "08 Zespół AI/Skrypty/lab_core/telemetry.py"}
+        )
+        self.assertFalse(safe)
+        self.assertIsNone(reason_ok)
 
 
 if __name__ == "__main__":
