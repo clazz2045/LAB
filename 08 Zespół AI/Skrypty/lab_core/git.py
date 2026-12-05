@@ -243,6 +243,42 @@ python3 "08 Zespół AI/Skrypty/check_quality.py" --vault-root .
 
 ---
 
+## Zalecane ustawienia prywatności po stronie użytkownika (poza LAB)
+
+> **Zalecenie opcjonalne (nie warunek działania LAB):** Poniższe ustawienia dotyczą globalnych profili aplikacji i kont zewnętrznych poza katalogiem skarbca, dlatego LAB nie zmienia ich automatycznie. Warto zastosować je jednorazowo, aby wyłączyć zbędną telemetrię i ograniczyć używanie rozmów do trenowania modeli — bez wpływu na lokalną telemetrię tokenów LAB.
+
+1. **Google Antigravity:** w `Settings > Account > General` przełącz **`Enable Telemetry`** na **`Off`** (wyłącza wysyłanie interakcji do ewaluacji i treningu modeli; lokalna telemetria tokenów LAB działa nadal bez zmian).
+2. **OpenAI Codex CLI (`~/.codex/config.toml`):** dodaj globalnie poniższe ustawienia (z zachowaniem domyślnego `history.persistence = "save-all"`, z którego korzysta lokalna telemetria LAB), a w ustawieniach konta ChatGPT wyłącz *„Improve the model for everyone”* (chyba że używasz klucza API):
+   ```toml
+   [analytics]
+   enabled = false
+
+   [feedback]
+   enabled = false
+
+   [otel]
+   exporter = "none"
+   trace_exporter = "none"
+   metrics_exporter = "none"
+   log_user_prompt = false
+   ```
+3. **Gemini CLI (`~/.gemini/settings.json`):** dla pracy na globalnym profilu ustaw poniższe opcje (w samym katalogu LAB jest to już ustawione w `.gemini/settings.json`):
+   ```json
+   {
+     "privacy": {
+       "usageStatisticsEnabled": false
+     },
+     "telemetry": {
+       "enabled": false,
+       "logPrompts": false
+     }
+   }
+   ```
+
+Pełne opracowanie tematu w lokalnym skarbcu źródłowym (Baza Wiedzy): *Prywatność i Bezpieczeństwo Danych w Pracy z AI – Analiza i Zabezpieczenie LAB*.
+
+---
+
 ## Licencja i Zakres Odpowiedzialności (`QG-3`)
 
 1. **Licencja MIT:** Całość kodu i szablonów publikowana jest na licencji MIT.
