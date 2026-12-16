@@ -246,6 +246,7 @@ class TestLabCoreQuality(unittest.TestCase):
             PortabilityInspector,
             EnginePurityInspector,
             ZeroPipInspector,
+            TestCoverageInspector,
             SkillsInspector,
         )
         inspectors = [
@@ -262,9 +263,10 @@ class TestLabCoreQuality(unittest.TestCase):
             PortabilityInspector(),
             EnginePurityInspector(),
             ZeroPipInspector(),
+            TestCoverageInspector(),
             SkillsInspector(),
         ]
-        self.assertEqual(len(inspectors), 14)
+        self.assertEqual(len(inspectors), 15)
         for insp in inspectors:
             self.assertTrue(hasattr(insp, "name"))
             self.assertTrue(callable(insp.inspect))
@@ -273,7 +275,7 @@ class TestLabCoreQuality(unittest.TestCase):
         from check_quality import QualityChecker
         root = find_vault_root(_current_dir)
         checker = QualityChecker(vault_root=root)
-        self.assertEqual(len(checker.inspectors), 14)
+        self.assertEqual(len(checker.inspectors), 15)
         report = checker.check_all()
         self.assertIn(report.status, {"ok", "attention", "broken"})
         self.assertEqual(report.rooms_count, 8)

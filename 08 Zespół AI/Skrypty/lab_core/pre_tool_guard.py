@@ -52,6 +52,29 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.dont_write_bytecode = True
 
+_scripts_root = Path(__file__).resolve().parent.parent
+if str(_scripts_root) not in sys.path:
+    sys.path.insert(0, str(_scripts_root))
+
+try:
+    from lab_core.config import ConfigError, ConfigManager
+except ImportError:
+    ConfigError = Exception  # type: ignore[misc,assignment]
+    ConfigManager = None  # type: ignore[misc,assignment]
+
+try:
+    from lab_core.constants import COORDINATOR_READ_LIMIT
+except ImportError:
+    COORDINATOR_READ_LIMIT = 2
+
+DEFAULT_KNOWLEDGE_READONLY_ENABLED = False
+DEFAULT_KNOWLEDGE_READ_MAX_LINES = 250
+KNOWLEDGE_ROOM_ROLES = (
+    "ingestion",
+    "atomic-synthesis-and-research",
+    "reference-and-assets",
+)
+
 # Narzędzia podlegające kontroli
 READ_TOOLS = frozenset({
     "read_file",
@@ -175,10 +198,8 @@ DENY_REASON_RESEARCH_MODEL = (
     "BLOKADA REGUŁY 8: Dla subagenta 'research' dopuszczalne są wyłącznie modele 'flash' lub 'flash_lite' (zakaz 'inherit' i 'pro')."
 )
 
-COORDINATOR_READ_LIMIT = 2
-
 DENY_REASON_READ_LIMIT = (
-    "BLOKADA REGUŁY 8: Wykorzystano limit 2 odczytów w sesji głównej. "
+    f"BLOKADA REGUŁY 8: Wykorzystano limit {COORDINATOR_READ_LIMIT} odczytów w sesji głównej. "
     "Zastosuj zasadę Stop & Ask: zadaj pytanie człowiekowi na czacie lub zdeleguj zwiad do subagenta."
 )
 
@@ -232,21 +253,36 @@ def is_subagent_session(transcript_path: Optional[str]) -> bool:
     Wydajność: odczyt pojedynczej linii pliku (<1 ms).
     Kryteria:
       1. Krok 0 transkryptu ma source == 'SYSTEM' oraz treść zawiera '[Message]' i 'sender='.
-      2. Lub katalog .system_generated/messages zawiera pliki komunikatów przychodzących.
+      2. Gdy krok 0 ma jawne źródło sesji głównej (USER_EXPLICIT / MODEL / USER_INPUT / message),
+         sesja należy do Koordynatora — nie wolno klasyfikować jej przez katalog messages/,
+         ponieważ w messages/ sesji rodzica trafiają odpowiedzi zwrotne od subagentów.
+      3. Dopiero przy braku lub pustym transkrypcie sprawdzany jest katalog .system_generated/messages.
     """
     if not transcript_path:
         return False
     try:
         tp = Path(transcript_path).resolve()
         if tp.is_file():
+            first_line = ""
             with open(tp, "r", encoding="utf-8", errors="replace") as f:
-                first_line = f.readline().strip()
+                for raw_line in f:
+                    stripped = raw_line.strip()
+                    if stripped:
+                        first_line = stripped
+                        break
             if first_line:
                 step = json.loads(first_line)
-                if step.get("source") == "SYSTEM":
-                    content = str(step.get("content", ""))
-                    if "[Message]" in content and "sender=" in content:
-                        return True
+                if isinstance(step, dict):
+                    if step.get("source") == "SYSTEM":
+                        content = str(step.get("content", ""))
+                        if "[Message]" in content and "sender=" in content:
+                            return True
+                    if (
+                        step.get("source") in ("USER_EXPLICIT", "MODEL")
+                        or step.get("type") == "USER_INPUT"
+                        or isinstance(step.get("message"), dict)
+                    ):
+                        return False
 
         messages_dir = tp.parent.parent / "messages"
         if messages_dir.is_dir():
@@ -354,7 +390,129 @@ def is_in_projects_or_operations(p: Path, vault_root: Path) -> bool:
         return False
 
 
-def is_allowed_coordinator_read(raw_path: str, vault_root: Path) -> Tuple[bool, Optional[str]]:
+def _load_guard_context(vault_root: Path) -> Tuple[bool, int, int, Dict[str, str]]:
+    """Ładuje ustawienia bramki Koordynatora oraz ścieżki pokoi wiedzy z ConfigManager."""
+    if ConfigManager is None:
+        return (
+            DEFAULT_KNOWLEDGE_READONLY_ENABLED,
+            COORDINATOR_READ_LIMIT,
+            DEFAULT_KNOWLEDGE_READ_MAX_LINES,
+            {},
+        )
+    try:
+        cfg = ConfigManager(vault_root=vault_root)
+        guard_cfg = cfg.coordinator_guard
+        knowledge_rooms: Dict[str, str] = {}
+        for role in KNOWLEDGE_ROOM_ROLES:
+            try:
+                room = cfg.get_room_by_role(role)
+                if room.path:
+                    knowledge_rooms[role] = room.path
+            except ConfigError:
+                pass
+        return (
+            guard_cfg.knowledge_readonly_enabled,
+            guard_cfg.coordinator_read_limit,
+            guard_cfg.knowledge_read_max_lines,
+            knowledge_rooms,
+        )
+    except ConfigError:
+        return (
+            DEFAULT_KNOWLEDGE_READONLY_ENABLED,
+            COORDINATOR_READ_LIMIT,
+            DEFAULT_KNOWLEDGE_READ_MAX_LINES,
+            {},
+        )
+
+
+def resolve_knowledge_room_role(
+    p: Path,
+    vault_root: Path,
+    knowledge_rooms: Dict[str, str],
+) -> Optional[str]:
+    """Zwraca rolę pokoju wiedzy, jeśli ścieżka leży wewnątrz skonfigurowanego pokoju wiedzy."""
+    if not knowledge_rooms:
+        return None
+    try:
+        p_res = p.resolve()
+        root_res = vault_root.resolve()
+        if not p_res.is_relative_to(root_res):
+            return None
+        for role, room_path in knowledge_rooms.items():
+            room_dir_res = (root_res / room_path).resolve()
+            if p_res != room_dir_res and p_res.is_relative_to(room_dir_res):
+                return role
+    except Exception:
+        return None
+    return None
+
+
+def _count_file_lines(file_path: Path) -> Optional[int]:
+    """Zlicza linie pliku w sposób bezpieczny dla dużych lub binarnych zasobów."""
+    if not file_path.is_file():
+        return None
+    try:
+        with open(file_path, "rb") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return None
+
+
+def _parse_positive_int(value: Any) -> Optional[int]:
+    """Konwertuje wartość na dodatnią liczbę całkowitą lub zwraca None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _check_knowledge_line_limit(
+    file_path: Path,
+    tool_args: Optional[Dict[str, Any]],
+    max_lines: int,
+) -> Tuple[bool, Optional[str]]:
+    """Weryfikuje limit linii odczytu dla plików w pokojach wiedzy."""
+    total_lines = _count_file_lines(file_path)
+    if total_lines is None or total_lines <= max_lines:
+        return True, None
+
+    args = tool_args if isinstance(tool_args, dict) else {}
+    start_raw = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+    end_raw = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+
+    if start_raw is None or end_raw is None:
+        return False, (
+            f"BLOKADA REGUŁY 8: Plik w pokoju wiedzy ma {total_lines} linii (limit: {max_lines} na jeden odczyt). "
+            f"Podaj jawnie parametry StartLine i EndLine mieszczące się w limicie {max_lines} linii "
+            f"(np. StartLine=1, EndLine={max_lines})."
+        )
+
+    start_line = _parse_positive_int(start_raw)
+    end_line = _parse_positive_int(end_raw)
+    if start_line is None or end_line is None or end_line < start_line:
+        return False, (
+            f"BLOKADA REGUŁY 8: Plik w pokoju wiedzy ma {total_lines} linii (limit: {max_lines}). "
+            f"Podaj poprawne dodatnie parametry StartLine i EndLine (EndLine >= StartLine, zakres <= {max_lines} linii)."
+        )
+
+    span = end_line - start_line + 1
+    if span > max_lines:
+        return False, (
+            f"BLOKADA REGUŁY 8: Żądany zakres {span} linii ({start_line}-{end_line}) przekracza limit {max_lines} linii "
+            f"(plik ma {total_lines} linii). Zawęź parametry StartLine i EndLine do maksymalnie {max_lines} linii."
+        )
+
+    return True, None
+
+
+def is_allowed_coordinator_read(
+    raw_path: str,
+    vault_root: Path,
+    tool_args: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, Optional[str]]:
     """Weryfikuje, czy plik może być odczytany przez Koordynatora w sesji głównej."""
     if not raw_path or not raw_path.strip():
         return False, DENY_REASON_READ_WHITELIST
@@ -402,7 +560,17 @@ def is_allowed_coordinator_read(raw_path: str, vault_root: Path) -> Tuple[bool, 
         if is_in_projects_or_operations(p, root):
             return True, None
 
-    # Wszystkie inne ścieżki (Baza Wiedzy, Zasoby, Skrypty, korzeń skarbca oraz pliki robocze projektów/operacji) są blokowane dla Koordynatora
+    # 8. Pokoje wiedzy (ingestion, atomic-synthesis-and-research, reference-and-assets) w trybie Read-Only (Opcja A)
+    knowledge_enabled, _, max_lines, knowledge_rooms = _load_guard_context(root)
+    if knowledge_enabled:
+        room_role = resolve_knowledge_room_role(p, root, knowledge_rooms)
+        if room_role is not None:
+            ok_lines, line_reason = _check_knowledge_line_limit(p, tool_args, max_lines)
+            if not ok_lines:
+                return False, line_reason
+            return True, None
+
+    # Wszystkie inne ścieżki (Skrypty, korzeń skarbca, pliki robocze projektów/operacji oraz pokoje wiedzy przy wyłączonej fladze) są blokowane
     return False, DENY_REASON_READ_WHITELIST
 
 
@@ -439,6 +607,7 @@ def reset_coordinator_read_counter(
 def check_and_increment_read_counter(
     transcript_path: Optional[str] = None,
     state_file: Optional[Path] = None,
+    read_limit: Optional[int] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Sprawdza i inkrementuje licznik odczytów dla Koordynatora w sesji głównej."""
     state = get_read_state(state_file)
@@ -471,9 +640,14 @@ def check_and_increment_read_counter(
         except Exception:
             pass
 
+    limit = read_limit if (read_limit is not None and read_limit > 0) else COORDINATOR_READ_LIMIT
     count = int(state.get("consecutive_reads", 0))
-    if count >= COORDINATOR_READ_LIMIT:
-        return False, DENY_REASON_READ_LIMIT
+    if count >= limit:
+        reason = (
+            f"BLOKADA REGUŁY 8: Wykorzystano limit {limit} odczytów w sesji głównej. "
+            "Zastosuj zasadę Stop & Ask: zadaj pytanie człowiekowi na czacie lub zdeleguj zwiad do subagenta."
+        )
+        return False, reason
 
     state["consecutive_reads"] = count + 1
     state["transcript_path"] = current_tp
@@ -854,13 +1028,18 @@ def evaluate_pre_tool(
             or tool_args.get("FilePath")
             or ""
         )
-        allowed, reason = is_allowed_coordinator_read(raw_path, root)
+        allowed, reason = is_allowed_coordinator_read(raw_path, root, tool_args=tool_args)
         if not allowed:
             return {"decision": "deny", "reason": reason or DENY_REASON_READ_WHITELIST}
 
         # Ścieżka dozwolona - sprawdzamy licznik kolejnych odczytów (nie wliczamy plików wewnętrznych /tmp oraz sesji/brain)
         if not is_internal_session_file(raw_path, root):
-            allowed_cnt, reason_cnt = check_and_increment_read_counter(transcript_path, state_file)
+            _, read_limit, _, _ = _load_guard_context(root)
+            allowed_cnt, reason_cnt = check_and_increment_read_counter(
+                transcript_path,
+                state_file,
+                read_limit=read_limit,
+            )
             if not allowed_cnt:
                 return {"decision": "deny", "reason": reason_cnt or DENY_REASON_READ_LIMIT}
 

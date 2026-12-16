@@ -36,6 +36,7 @@ for _candidate in [_script_dir, *_script_dir.parents]:
 
 from core_config import ConfigError, ConfigManager, find_vault_root
 from check_quality import QualityChecker
+from checkpoint import extract_handoff_from_log_content
 from rollover_agenda import AgendaRollover
 from projects import ProjectManager
 from lab_core.skills import discover_skills, read_project_skill_config
@@ -141,6 +142,64 @@ class SessionBootstrap:
             limit_fmt = f"{budget // 1000}k" if budget >= 1000 and budget % 1000 == 0 else str(budget)
             return f"🧠 0 / {limit_fmt} (0.0%) 🟢"
 
+    def read_last_handoff(self) -> Optional[Dict[str, str]]:
+        """Odczytuje sekcję Handoff z najnowszego Dziennika Sesji lub zwraca None."""
+        if self.config is None:
+            return None
+        try:
+            ai_team_room = self.config.get_room_by_role("governance-and-engine")
+            logs_dir = self.vault_root / ai_team_room.path / "Dzienniki Sesji"
+        except Exception:
+            return None
+
+        if not logs_dir.is_dir():
+            return None
+
+        vault_res = self.vault_root.resolve()
+        logs_res = logs_dir.resolve()
+        if not logs_res.is_relative_to(vault_res):
+            return None
+
+        candidates: List[Path] = []
+        try:
+            for root_str, dirs, files in os.walk(logs_res):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for fname in files:
+                    if fname.startswith(".") or not fname.endswith(".md") or fname.lower() == "readme.md":
+                        continue
+                    candidates.append(Path(root_str) / fname)
+        except OSError:
+            return None
+
+        if not candidates:
+            return None
+
+        def _sort_key(path: Path) -> tuple[str, float]:
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return (path.name, mtime)
+
+        latest = max(candidates, key=_sort_key)
+        latest_res = latest.resolve()
+        if not latest_res.is_relative_to(vault_res):
+            return None
+
+        try:
+            raw_content = latest_res.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+        handoff_text = extract_handoff_from_log_content(raw_content)
+        if not handoff_text:
+            return None
+
+        return {
+            "file": str(latest_res.relative_to(vault_res)),
+            "content": handoff_text,
+        }
+
     def run(self, dry_run: bool = False) -> Dict[str, Any]:
         """Uruchamia wszystkie kroki bootstrapu sesji i zwraca zwięzły raport stanu."""
         telemetry_statusline = self.read_telemetry_statusline()
@@ -154,6 +213,7 @@ class SessionBootstrap:
                 "projects_summary": {"active_count": 0, "active_list": [], "active_details": [], "total_count": 0},
                 "available_skills": [],
                 "skills_eval_alert": [],
+                "last_handoff": None,
                 "telemetry_statusline": telemetry_statusline,
                 "ticket": {
                     "component": "config",
@@ -291,6 +351,7 @@ class SessionBootstrap:
             "projects_summary": projects_summary,
             "available_skills": available_skills,
             "skills_eval_alert": skills_eval_alert,
+            "last_handoff": self.read_last_handoff(),
             "ticket": ticket,
         }
 
@@ -325,6 +386,13 @@ def format_text_output(data: Dict[str, Any]) -> str:
 
     avail_skills = data.get("available_skills", [])
     lines.append(f"  - Półka skilli:       {len(avail_skills)} dostępnych")
+
+    last_handoff = data.get("last_handoff")
+    if isinstance(last_handoff, dict) and last_handoff.get("content"):
+        preview = " ".join(str(last_handoff["content"]).splitlines()).strip()
+        if len(preview) > 100:
+            preview = preview[:97] + "..."
+        lines.append(f"  - Ostatni Handoff:    {preview}")
 
     skills_eval_alert = data.get("skills_eval_alert") or []
     if skills_eval_alert:

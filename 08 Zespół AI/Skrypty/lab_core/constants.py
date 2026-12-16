@@ -112,6 +112,7 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "checkpoint.py",
     "core_config.py",
     "drain_inbox.py",
+    "media_ingest.py",
     "projects.py",
     "rollover_agenda.py",
     "session_bootstrap.py",
@@ -123,6 +124,7 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "integrations/raycast/lab-set-theme-raycast.sh",
     "integrations/raycast/lab-start-session-raycast.sh",
     "integrations/raycast/lab-token-telemetry-raycast.sh",
+    "integrations/shortcuts/hide_my_email.py",
     # Rdzeń lab_core
     "lab_core/__init__.py",
     "lab_core/capsule.py",
@@ -174,6 +176,7 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "lab_core/quality/inspectors/rooms.py",
     "lab_core/quality/inspectors/skills.py",
     "lab_core/quality/inspectors/subagents.py",
+    "lab_core/quality/inspectors/test_coverage.py",
     "lab_core/quality/inspectors/workshop.py",
     "lab_core/quality/inspectors/zero_pip.py",
     # Zestaw testów jednostkowych (100% stdlib unittest)
@@ -184,9 +187,11 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "tests/test_drain_and_quality.py",
     "tests/test_engine_purity.py",
     "tests/test_git_sync.py",
+    "tests/test_hide_my_email.py",
     "tests/test_installer.py",
     "tests/test_lab_core.py",
     "tests/test_mail_to_lab.py",
+    "tests/test_media_ingest.py",
     "tests/test_metadata.py",
     "tests/test_pdf_export_style.py",
     "tests/test_phase6_gate.py",
@@ -202,6 +207,51 @@ CANONICAL_ENGINE_ALLOWLIST: frozenset[str] = frozenset({
     "tests/test_stop_guard.py",
     "tests/test_subagents_policy.py",
     "tests/test_telemetry.py",
+    "tests/test_test_coverage.py",
     "tests/test_token_telemetry.py",
     "tests/test_vault_radar.py",
 })
+
+# Zamrożony rejestr starszych modułów/skryptów sprzed wdrożenia bramki TestCoverageInspector.
+# Brak pliku tests/test_<nazwa>.py dla tych wpisów raportuje WARNING (ATTENTION), nie ERROR (BROKEN).
+# Każdy NOWY skrypt poza tym rejestrem bez testu unittest generuje twardy ERROR.
+LEGACY_SCRIPTS_WITHOUT_DIRECT_TEST: frozenset[str] = frozenset({
+    "check_quality.py",
+    "drain_inbox.py",
+    "rollover_agenda.py",
+    "lab_core/capsule.py",
+    "lab_core/compliance.py",
+    "lab_core/config.py",
+    "lab_core/constants.py",
+    "lab_core/distillate.py",
+    "lab_core/env.py",
+    "lab_core/export.py",
+    "lab_core/git.py",
+    "lab_core/mail.py",
+    "lab_core/markdown.py",
+    "lab_core/prompt.py",
+    "lab_core/radar.py",
+    "lab_core/routing.py",
+    "lab_core/scratchpad.py",
+    "lab_core/security.py",
+    "lab_core/skills.py",
+    "lab_core/subagents.py",
+    "lab_core/templates.py",
+    "lab_core/themes.py",
+    "lab_core/quality/context.py",
+    "lab_core/quality/inspectors/assets.py",
+    "lab_core/quality/inspectors/governance_style.py",
+    "lab_core/quality/inspectors/inbox.py",
+    "lab_core/quality/inspectors/management.py",
+    "lab_core/quality/inspectors/notes_links.py",
+    "lab_core/quality/inspectors/products.py",
+    "lab_core/quality/inspectors/readmes.py",
+    "lab_core/quality/inspectors/rooms.py",
+    "lab_core/quality/inspectors/skills.py",
+    "lab_core/quality/inspectors/subagents.py",
+    "lab_core/quality/inspectors/workshop.py",
+    "lab_core/quality/inspectors/zero_pip.py",
+})
+
+# Wspólny limit kolejnych odczytów Koordynatora przed wywołaniem subagenta (SSOT dla pre_tool_guard i compliance)
+COORDINATOR_READ_LIMIT: int = 2

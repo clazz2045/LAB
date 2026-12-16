@@ -200,7 +200,7 @@ class InboxDrainer:
                 content = note_path.read_text(encoding="utf-8", errors="ignore")
                 if clean_url in content:
                     return note_path
-                if vid and (f"v={vid}" in content or f"youtu.be/{vid}" in content or f"/shorts/{vid}" in content):
+                if vid and any(extract_youtube_video_id(u) == vid for u in extract_urls(content)):
                     return note_path
             except Exception:
                 continue

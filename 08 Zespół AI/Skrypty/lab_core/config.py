@@ -152,6 +152,14 @@ class TelemetryConfig:
 
 
 @dataclass(frozen=True)
+class CoordinatorGuardConfig:
+    """Konfiguracja bramki odczytu Koordynatora w sesji głównej."""
+    knowledge_readonly_enabled: bool = False
+    coordinator_read_limit: int = 2
+    knowledge_read_max_lines: int = 250
+
+
+@dataclass(frozen=True)
 class PresentationConfig:
     """Konfiguracja wizualna i design tokeny."""
     theme_preset: str
@@ -233,6 +241,7 @@ class ConfigManager:
         self.rooms: Dict[str, RoomConfig] = {}
         self.ai_team: AITeamConfig
         self.telemetry: TelemetryConfig = TelemetryConfig()
+        self.coordinator_guard: CoordinatorGuardConfig = CoordinatorGuardConfig()
         self.presentation: PresentationConfig
         self.human_thoughts_policy: HumanThoughtsPolicyConfig
         self.workshop_policy: WorkshopPolicyConfig
@@ -271,6 +280,7 @@ class ConfigManager:
         self._parse_rooms()
         self._parse_ai_team()
         self._parse_telemetry()
+        self._parse_coordinator_guard()
         self._parse_presentation()
         self._parse_policies()
 
@@ -461,6 +471,35 @@ class ConfigManager:
                 f"Pole [telemetry].session_token_budget musi być dodatnią liczbą całkowitą, otrzymano: {raw_budget!r}"
             )
         self.telemetry = TelemetryConfig(session_token_budget=raw_budget)
+
+    def _parse_coordinator_guard(self) -> None:
+        raw_guard = self._raw_data.get("coordinator_guard", {})
+        if not isinstance(raw_guard, dict):
+            raise ConfigValidationError("Sekcja [coordinator_guard] musi być tabelą TOML.")
+
+        enabled = raw_guard.get("knowledge_readonly_enabled", False)
+        if not isinstance(enabled, bool):
+            raise ConfigValidationError(
+                f"Pole [coordinator_guard].knowledge_readonly_enabled musi być wartością logiczną (bool), otrzymano: {enabled!r}"
+            )
+
+        read_limit = raw_guard.get("coordinator_read_limit", 2)
+        if isinstance(read_limit, bool) or not isinstance(read_limit, int) or read_limit <= 0:
+            raise ConfigValidationError(
+                f"Pole [coordinator_guard].coordinator_read_limit musi być dodatnią liczbą całkowitą, otrzymano: {read_limit!r}"
+            )
+
+        max_lines = raw_guard.get("knowledge_read_max_lines", 250)
+        if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines <= 0:
+            raise ConfigValidationError(
+                f"Pole [coordinator_guard].knowledge_read_max_lines musi być dodatnią liczbą całkowitą, otrzymano: {max_lines!r}"
+            )
+
+        self.coordinator_guard = CoordinatorGuardConfig(
+            knowledge_readonly_enabled=enabled,
+            coordinator_read_limit=read_limit,
+            knowledge_read_max_lines=max_lines,
+        )
 
     def _parse_presentation(self) -> None:
         pres_dict = self._raw_data["presentation"]

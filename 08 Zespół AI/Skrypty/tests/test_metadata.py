@@ -48,6 +48,25 @@ class TestMetadataExtraction(unittest.TestCase):
         url = "https://www.youtube.com/shorts/JOJ5zihcd6Q"
         self.assertEqual(extract_youtube_video_id(url), "JOJ5zihcd6Q")
 
+    def test_extract_youtube_video_id_live(self):
+        url = "https://www.youtube.com/live/JOJ5zihcd6Q"
+        self.assertEqual(extract_youtube_video_id(url), "JOJ5zihcd6Q")
+
+    def test_extract_youtube_video_id_live_with_query(self):
+        url = "https://www.youtube.com/live/JOJ5zihcd6Q?si=ObFk2YurPia3GxY"
+        self.assertEqual(extract_youtube_video_id(url), "JOJ5zihcd6Q")
+
+    def test_extract_youtube_video_id_live_without_id(self):
+        self.assertIsNone(extract_youtube_video_id("https://www.youtube.com/live/"))
+        self.assertIsNone(extract_youtube_video_id("https://www.youtube.com/live"))
+
+    def test_extract_youtube_video_id_embed(self):
+        url = "https://www.youtube.com/embed/JOJ5zihcd6Q"
+        self.assertEqual(extract_youtube_video_id(url), "JOJ5zihcd6Q")
+
+    def test_extract_youtube_video_id_invalid_short_id(self):
+        self.assertIsNone(extract_youtube_video_id("https://www.youtube.com/live/short_id"))
+
     def test_extract_youtube_video_id_non_youtube(self):
         url = "https://arstechnica.com/science/2026/11/what-happens-to-mathematics/"
         self.assertIsNone(extract_youtube_video_id(url))
@@ -156,7 +175,7 @@ class TestMetadataExtraction(unittest.TestCase):
         self.assertIn("## 💡 Abstrakt i Główna Teza (Executive Summary)", content)
         self.assertIn("## 🔍 Dowody, Fakty i Szczegóły Techniczne", content)
         self.assertIn("## ⏱️ Chronologiczna Oś Czasu Materiału ([mm:ss])", content)
-        self.assertIn("## 💡 Implikacje i Zastosowanie w Systemie LAB", content)
+        self.assertIn("## 🚀 Implikacje i Wnioski", content)
         self.assertIn("## 🔗 Powiązania i Przestrzenie Tematyczne", content)
         self.assertIn("## 🎙️ Transkrypcja Źródłowa (*źródło: youtube-timedtext (pl)*)", content)
         self.assertIn("[00:00] Pierwsze zdanie z napisów.", content)

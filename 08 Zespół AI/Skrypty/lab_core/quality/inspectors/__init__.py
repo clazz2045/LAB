@@ -16,6 +16,7 @@ from .readmes import ReadmesInspector
 from .rooms import RoomsInspector
 from .skills import SkillsInspector
 from .subagents import SubagentsPolicyInspector
+from .test_coverage import TestCoverageInspector
 from .workshop import WorkshopAndThoughtsInspector
 from .zero_pip import ZeroPipInspector
 
@@ -33,5 +34,6 @@ __all__ = [
     "PortabilityInspector",
     "EnginePurityInspector",
     "SkillsInspector",
+    "TestCoverageInspector",
     "ZeroPipInspector",
 ]

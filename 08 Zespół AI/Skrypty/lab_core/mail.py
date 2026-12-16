@@ -195,7 +195,6 @@ def format_mail_markdown(data: Dict[str, Any]) -> Tuple[str, str]:
         "  - email",
         "  - poczta",
         "  - skrzynka",
-        "consumed: false",
         "---",
         "",
         f"# ✉️ {subject}",

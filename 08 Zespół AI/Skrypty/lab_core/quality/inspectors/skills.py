@@ -13,11 +13,25 @@ from lab_core.constants import CANONICAL_ROLE_KEYS, IGNORED_DIRS
 from lab_core.markdown import normalize_nfc, parse_frontmatter
 from lab_core.quality.context import QualityContext, QualityInspector
 from lab_core.skills import (
+    SKILL_ENTRY_FILE,
+    SkillMetadata,
     VALID_PROJECT_TYPES,
     VALID_SKILL_MODES,
     discover_environment_skills,
     discover_skills,
+    find_canonical_card,
+    get_skills_dir,
     read_project_skill_config,
+)
+
+_SKILL_SUBDIR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])(reference|scripts)/([A-Za-z0-9_.*-]+)")
+_URL_STRIP_RE = re.compile(r"https?://\S+")
+_STANDALONE_NOTE_MARKERS: Tuple[str, ...] = (
+    "nie występują lokalnie",
+    "brak katalogu",
+    "standalone `skill.md`",
+    "standalone skill.md",
+    "nie próbuj odczytywać",
 )
 
 _ACTIVE_STATUSES: Set[str] = {"active", "w toku", "w_toku", "in_progress", "in-progress", "started"}
@@ -56,6 +70,7 @@ class SkillsInspector(QualityInspector):
     def inspect(self, ctx: QualityContext) -> None:
         # 1. Inspekcja półki skilli (08 Zespół AI/Skille/)
         shelf_skills = discover_skills(ctx.vault_root, config=ctx.config)
+        skills_dir = get_skills_dir(ctx.vault_root, config=ctx.config)
         ctx.stats["skills_shelf_count"] = len(shelf_skills)
         ctx.stats["skills_shelf_valid"] = sum(1 for s in shelf_skills if s.valid)
 
@@ -78,6 +93,8 @@ class SkillsInspector(QualityInspector):
             shelf_keys.add(normalize_nfc(skill.slug).strip().lower())
             if skill.name:
                 shelf_keys.add(normalize_nfc(skill.name).strip().lower())
+
+            self._check_missing_skill_subdirs(ctx, skills_dir, skill)
 
         # 2. Spójność skilli w aktywnych projektach (03 Projekty/)
         ctx.stats["custom_skill_projects"] = 0
@@ -209,25 +226,64 @@ class SkillsInspector(QualityInspector):
 
     @staticmethod
     def _find_project_card(proj_dir: Path) -> Optional[Path]:
-        for cand in sorted(proj_dir.glob("PR-*.md")):
-            return cand
-        for cand in sorted(proj_dir.glob("*.md")):
-            if cand.name not in {"progress-report.md", "PLAN.md"} and not re.match(r"^\d{4}-", cand.name):
-                return cand
-        return None
+        return find_canonical_card(proj_dir)
 
     @staticmethod
     def _is_project_active(proj_dir: Path, card_path: Optional[Path]) -> bool:
-        """Ustala czy projekt jest aktywny na podstawie frontmattera karty lub PLAN.md."""
-        for candidate in (card_path, proj_dir / "PLAN.md"):
-            if candidate is None or not candidate.is_file():
-                continue
-            fm, _ = parse_frontmatter(candidate)
-            raw_status = str(fm.get("status", "")).strip().lower()
-            if not raw_status:
-                continue
-            if any(k in raw_status for k in _ARCHIVED_OR_INACTIVE_STATUSES):
-                return False
-            if any(k in raw_status for k in _ACTIVE_STATUSES):
-                return True
+        """Ustala czy projekt jest aktywny na podstawie frontmattera kanonicznej karty (PR-*.md / OP-*.md)."""
+        if card_path is None or not card_path.is_file():
+            return False
+        fm, _ = parse_frontmatter(card_path)
+        raw_status = str(fm.get("status", "")).strip().lower()
+        if not raw_status:
+            return True
+        if any(k in raw_status for k in _ARCHIVED_OR_INACTIVE_STATUSES):
+            return False
+        if any(k in raw_status for k in _ACTIVE_STATUSES):
+            return True
         return True
+
+    @staticmethod
+    def _check_missing_skill_subdirs(
+        ctx: QualityContext,
+        skills_dir: Path,
+        skill: SkillMetadata,
+    ) -> None:
+        """Zgłasza ostrzeżenie, gdy SKILL.md odwołuje się do brakujących podkatalogów reference/ lub scripts/."""
+        skill_dir = (skills_dir / skill.slug).resolve()
+        skill_md = skill_dir / SKILL_ENTRY_FILE
+        if not skill_md.is_file():
+            return
+        try:
+            raw_text = skill_md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return
+
+        _, body = parse_frontmatter(raw_text)
+        missing_refs: Dict[str, List[str]] = {}
+        for line in body.splitlines():
+            line_low = line.lower()
+            if any(marker in line_low for marker in _STANDALONE_NOTE_MARKERS):
+                continue
+            cleaned_line = _URL_STRIP_RE.sub("", line)
+            for match in _SKILL_SUBDIR_REF_RE.finditer(cleaned_line):
+                subdir, target_name = match.group(1), match.group(2)
+                if "*" in target_name:
+                    continue
+                if not (skill_dir / subdir).is_dir():
+                    ref = f"{subdir}/{target_name}"
+                    refs = missing_refs.setdefault(subdir, [])
+                    if ref not in refs:
+                        refs.append(ref)
+
+        for subdir, refs in sorted(missing_refs.items()):
+            sample = ", ".join(refs[:3])
+            ctx.add_finding(
+                level="warning",
+                category="skills",
+                path=skill.path,
+                message=(
+                    f"Skill '{skill.slug}' odwołuje się do '{sample}', "
+                    f"ale brak lokalnego podkatalogu '{subdir}/' w '{skill.slug}/'."
+                ),
+            )

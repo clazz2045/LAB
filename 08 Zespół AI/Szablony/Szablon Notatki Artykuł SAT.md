@@ -21,7 +21,6 @@ topics: []
 > - **Autor / Źródło:** {{AUTHOR}}
 > - **Link źródłowy:** [{{SOURCE_URL}}]({{SOURCE_URL}})
 > - **Status opracowania:** {{STAGE_STATUS}}
-> - **Status lektury:** 🔴 Oczekuje na weryfikację (`consumed: false`)
 
 ---
 

@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 _scripts_dir = Path(__file__).resolve().parent.parent
@@ -35,6 +36,7 @@ if str(_scripts_dir) not in sys.path:
 from lab_core.stop_guard import (
     CACHE_TELEMETRY_PATH,
     LOG_FILE_PATH,
+    _resolve_db_and_logs,
     evaluate_stop,
     extract_latest_token_metrics,
     has_code_implementation_block,
@@ -646,6 +648,182 @@ class TestStopGuard(unittest.TestCase):
                 os.environ["ANTIGRAVITY_CONVERSATION_ID"] = old_cid
             if old_meta is not None:
                 os.environ["ANTIGRAVITY_SOURCE_METADATA"] = old_meta
+
+    def test_evaluate_stop_blocks_unregistered_subagent_with_messages_dir_json_and_rejected_row(self) -> None:
+        """Obecność odpowiedzi w messages/ Koordynatora lub samego wpisu 'rejected' nie zdejmuje blokady Stop."""
+        from lab_core.schema import init_master_db, log_subagent_dispatch
+
+        vault_dir = self.temp_dir / "vault_msg_unreg"
+        db_dir = vault_dir / "07 Bazy Danych"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "lab_master.db"
+        init_master_db(db_path, instance_name="LAB")
+
+        sub_id = "sub-msg-77"
+        (self.messages_dir / "sub-msg-77.json").write_text(
+            json.dumps({"sender": sub_id, "content": "Wynik"}), encoding="utf-8"
+        )
+        steps = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Sprawdź"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Klara"}}],
+            },
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T18:00:00Z sender={sub_id} content=Wynik\n</SYSTEM_MESSAGE>",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Gotowe.\n\n🧠 100k / 250k (40.0%) 🟢",
+            },
+        ]
+        self._write_transcript(steps)
+
+        # 1. Plik w messages/ u Koordynatora nie wyłącza stop_guard
+        res_block = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_block.get("decision"), "continue")
+        self.assertIn(sub_id, res_block.get("reason", ""))
+
+        # 2. Sam wpis 'rejected' w subagent_dispatches nadal blokuje
+        log_subagent_dispatch(db_path, "Klara", "research", "rejected", 100, "Brak --skill", subagent_id=sub_id)
+        res_rej = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_rej.get("decision"), "continue")
+
+        # 3. Dopiero wpis 'accepted' odblokowuje
+        log_subagent_dispatch(db_path, "Klara", "research", "accepted", 100, "OK", subagent_id=sub_id)
+        res_ok = evaluate_stop({
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(self.transcript),
+            "vaultRoot": str(vault_dir),
+        })
+        self.assertEqual(res_ok.get("decision"), "allow")
+
+    def test_resolve_db_and_logs_without_vault_root_finds_real_vault(self) -> None:
+        """Regresja: _resolve_db_and_logs(None) musi rozwiązać vault_root i lab_master.db bez NameError."""
+        resolved_root, db_path, logs_dir, maks_name, ada_name = _resolve_db_and_logs(None)
+        self.assertIsNotNone(resolved_root)
+        self.assertTrue((resolved_root / "lab.config.toml").is_file())
+        self.assertIsNotNone(db_path)
+        self.assertTrue(db_path.is_file())
+        self.assertIsNotNone(logs_dir)
+        self.assertTrue(maks_name)
+        self.assertTrue(ada_name)
+
+    def test_evaluate_stop_blocks_unregistered_subagent_without_vault_root_realistic_transcript(self) -> None:
+        """Regresja Wektora E: realny format transcript.jsonl z invoke_subagent i brak vaultRoot w payloadzie."""
+        from lab_core.schema import init_master_db, log_subagent_dispatch
+
+        vault_dir = self.temp_dir / "vault_real_fmt"
+        db_dir = vault_dir / "07 Bazy Danych"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "lab_master.db"
+        init_master_db(db_path, instance_name="LAB")
+
+        sub_id = "9ac27a6b-65a9-408c-9b70-d5231d113b24"
+        steps = [
+            {
+                "step_index": 20,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\nSprawdź bazę.\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 21,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [
+                    {"name": "invoke_subagent", "args": {"Role": "Database Architect", "TypeName": "research", "Model": "flash"}},
+                ],
+            },
+            {
+                "step_index": 22,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    'Created the following subagent:\n{\n'
+                    f'  "conversationId": "{sub_id}",\n'
+                    f'  "logAbsoluteUri": "file:///tmp/{sub_id}/transcript.jsonl"\n'
+                    "}"
+                ),
+            },
+            {
+                "step_index": 23,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Zleciłem Kindze diagnostykę. Oczekuję na destylat SAT.\n\n*Telemetria: 🧠 52.2k / 250k (20.9%) 🟢*",
+            },
+            {
+                "step_index": 24,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    f"[Message] timestamp=2026-12-09T13:20:07Z sender={sub_id} priority=MESSAGE_PRIORITY_HIGH content=## Fakty\n- Brak wpisów.\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 27,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Przyczyną jest brak wpisów.\n\n*Telemetria: 🧠 56.7k / 250k (22.7%) 🟢*",
+            },
+        ]
+        self._write_transcript(steps)
+
+        with mock.patch("lab_core.env.find_vault_root", return_value=vault_dir):
+            # 1. Brak wpisu w subagent_dispatches i brak vaultRoot w payloadzie -> blokada Wektora E
+            res_block = evaluate_stop({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": str(self.transcript),
+            })
+            self.assertEqual(res_block.get("decision"), "continue")
+            self.assertIn(sub_id, res_block.get("reason", ""))
+
+            # 2. Wpis 'rejected' nadal blokuje
+            log_subagent_dispatch(db_path, "Kinga", "database_code", "rejected", 764, "Za długi", subagent_id=sub_id)
+            res_rej = evaluate_stop({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": str(self.transcript),
+            })
+            self.assertEqual(res_rej.get("decision"), "continue")
+
+            # 3. Wpis 'accepted' odblokowuje
+            log_subagent_dispatch(db_path, "Kinga", "database_code", "accepted", 400, "OK", subagent_id=sub_id)
+            res_ok = evaluate_stop({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": str(self.transcript),
+            })
+            self.assertEqual(res_ok.get("decision"), "allow")
 
 
 if __name__ == "__main__":

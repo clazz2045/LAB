@@ -131,6 +131,27 @@ def resolve_llm_provider(vault_root: Optional[Union[str, Path]] = None) -> str:
     return ""
 
 
+def resolve_instance_name(
+    vault_root: Optional[Union[str, Path]] = None,
+    default: str = "LAB",
+) -> str:
+    """Odczytuje [system].instance_name z lab.config.toml (z bezpiecznym fallbackiem)."""
+    if ConfigManager is None:
+        return default
+    target_root = _resolve_target_vault_root(vault_root)
+    if target_root is None:
+        return default
+    cfg_file = target_root / "lab.config.toml"
+    if not cfg_file.is_file():
+        return default
+    try:
+        cfg = ConfigManager(config_path=cfg_file, vault_root=target_root)
+        name = str(getattr(cfg, "instance_name", "") or "").strip()
+        return name or default
+    except Exception:
+        return default
+
+
 def resolve_session_token_budget(
     vault_root: Optional[Union[str, Path]] = None,
     default: int = DEFAULT_WINDOW_LIMIT,
@@ -335,8 +356,9 @@ def format_statusline(metrics: TokenMetrics) -> str:
     return f"🧠 {used_fmt} / {limit_fmt} ({metrics.percentage:.1f}%) {metrics.zone_icon}"
 
 
-def format_terminal_summary(metrics: TokenMetrics) -> str:
+def format_terminal_summary(metrics: TokenMetrics, instance_name: Optional[str] = None) -> str:
     """Generuje czytelny raport terminalowy."""
+    inst = (instance_name or "").strip() or resolve_instance_name()
     used_fmt = format_tokens(metrics.total_context_tokens)
     limit_fmt = format_tokens(metrics.limit)
     step_str = str(metrics.step_index) if metrics.step_index is not None else "N/A"
@@ -344,7 +366,7 @@ def format_terminal_summary(metrics: TokenMetrics) -> str:
 
     lines = [
         "=" * 64,
-        "LAB 3.0 • TELEMETRIA OKNA KONTEKSTOWEGO SESJI (PZW)",
+        f"{inst} • TELEMETRIA OKNA KONTEKSTOWEGO SESJI (PZW)",
         "=" * 64,
         f"Transkrypt sesji  : {path_str}",
         f"Ostatni krok logu : {step_str}",
@@ -1458,11 +1480,12 @@ def generate_telemetry_report(
     )
 
 
-def format_session_summary(summary: SessionSummary) -> str:
+def format_session_summary(summary: SessionSummary, instance_name: Optional[str] = None) -> str:
     """Formatuje zwięzłe podsumowanie zużycia sesji do terminala."""
+    inst = (instance_name or "").strip() or resolve_instance_name()
     lines = [
         "=" * 64,
-        "LAB 3.0 • PODSUMOWANIE ZUŻYCIA SESJI (GŁÓWNA + SUBAGENCI)",
+        f"{inst} • PODSUMOWANIE ZUŻYCIA SESJI (GŁÓWNA + SUBAGENCI)",
         "=" * 64,
         f"Sesja ID       : {summary.session_id} ({summary.session_date})",
         f"Subagenci      : {summary.subagents_count}",
@@ -1475,11 +1498,12 @@ def format_session_summary(summary: SessionSummary) -> str:
     return "\n".join(lines)
 
 
-def format_telemetry_report(report: TelemetryReport) -> str:
+def format_telemetry_report(report: TelemetryReport, instance_name: Optional[str] = None) -> str:
     """Formatuje okresowy raport dzienny zużycia tokenów."""
+    inst = (instance_name or "").strip() or resolve_instance_name()
     lines = [
         "=" * 72,
-        f"LAB 3.0 • RAPORT TELEMETRII ({report.date_from} .. {report.date_to})",
+        f"{inst} • RAPORT TELEMETRII ({report.date_from} .. {report.date_to})",
         "=" * 72,
     ]
     if not report.days:

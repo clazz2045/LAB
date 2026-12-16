@@ -43,6 +43,8 @@ from .diagnostics import (
 from .schema import init_master_db, verify_master_db
 from .templates import (
     generate_agents_contract,
+    generate_claude_entrypoint,
+    generate_gemini_entrypoint,
     generate_operations_index,
     generate_projects_index,
     generate_room_readme,
@@ -222,6 +224,45 @@ class UpdateResult:
         data = asdict(self)
         data["vault_root"] = str(self.vault_root)
         return data
+
+
+CLAUDE_SETTINGS_DEFAULT: Dict[str, Any] = {
+    "env": {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+    },
+    "permissions": {
+        "deny": [
+            "Read(.env*)",
+            "Read(**/.env*)",
+            "Read(**/*.pem)",
+            "Read(**/*.key)",
+            "Read(~/.ssh/**)",
+            "Read(~/.aws/**)",
+            "Read(~/.config/rclone/**)",
+        ]
+    },
+}
+
+GEMINI_SETTINGS_DEFAULT: Dict[str, Any] = {
+    "privacy": {
+        "usageStatisticsEnabled": False,
+    },
+    "telemetry": {
+        "enabled": False,
+        "logPrompts": False,
+    },
+}
+
+
+def _render_hooks_json(src_hooks: Path, ai_room_path: str) -> str:
+    """Wczytuje .agents/hooks.json i dostosowuje ścieżkę pokoju 08."""
+    hooks_text = src_hooks.read_text(encoding="utf-8")
+    if ai_room_path != "08 Zespół AI":
+        hooks_text = hooks_text.replace("08 Zespół AI/Skrypty/", f"{ai_room_path}/Skrypty/")
+    json.loads(hooks_text)
+    return hooks_text
 
 
 def _build_codex_config_toml(ai_room_path: str) -> str:
@@ -711,6 +752,9 @@ class LabEngineInstaller:
         # 4. Utworzenie czystych plików zarządczych
         self._create_management_files(config_mgr)
 
+        # 4B. Bazowe konfiguracje środowisk AI (.claude/settings.json, .gemini/settings.json)
+        self._create_agent_env_configs(config_mgr)
+
         # 5. Konfiguracja Obsidiana (.obsidian/appearance.json, app.json, bookmarks.json, lab-design-tokens.css)
         self._create_obsidian_config(config_mgr)
 
@@ -911,13 +955,40 @@ created: {time.strftime('%Y-%m-%d')}
                 dashboard_file.write_text(dash_content, encoding="utf-8")
                 self.created.append(str(dashboard_file.relative_to(config.vault_root)))
 
-        # 5. AGENTS.md (Główny kontrakt AI)
-        agents_file = config.vault_root / "AGENTS.md"
-        if not agents_file.exists() or self.options.force:
-            agents_file.write_text(generate_agents_contract(config), encoding="utf-8")
-            self.created.append("AGENTS.md")
-        else:
-            self.skipped.append("AGENTS.md (istnieje)")
+        # 5. Kontrakty wejściowe AI (AGENTS.md + lekkie wskaźniki CLAUDE.md, GEMINI.md)
+        for contract_name, generator in (
+            ("AGENTS.md", generate_agents_contract),
+            ("CLAUDE.md", generate_claude_entrypoint),
+            ("GEMINI.md", generate_gemini_entrypoint),
+        ):
+            contract_file = config.vault_root / contract_name
+            if not contract_file.exists() or self.options.force:
+                if contract_file.exists():
+                    _backup_if_exists(contract_file)
+                contract_file.write_text(generator(config), encoding="utf-8")
+                self.created.append(contract_name)
+            else:
+                self.skipped.append(f"{contract_name} (istnieje)")
+
+    def _create_agent_env_configs(self, config: ConfigManager) -> None:
+        """Tworzy bazowe pliki konfiguracyjne środowisk Claude Code i Gemini CLI."""
+        for rel_str, payload in (
+            (".claude/settings.json", CLAUDE_SETTINGS_DEFAULT),
+            (".gemini/settings.json", GEMINI_SETTINGS_DEFAULT),
+        ):
+            cfg_path = config.vault_root / rel_str
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cfg_path.exists() or self.options.force:
+                if cfg_path.exists():
+                    bak = _backup_if_exists(cfg_path)
+                    if bak:
+                        self.created.append(f"{cfg_path.parent.name}/{bak.name}")
+                cfg_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+                json.loads(cfg_text)
+                cfg_path.write_text(cfg_text, encoding="utf-8")
+                self.created.append(rel_str)
+            else:
+                self.skipped.append(f"{rel_str} (istnieje)")
 
     def _create_obsidian_config(self, config: ConfigManager) -> None:
         """Tworzy konfigurację katalogu .obsidian."""
@@ -1165,7 +1236,8 @@ created: {time.strftime('%Y-%m-%d')}
             if not dst_hooks.exists() or self.options.force:
                 if dst_hooks.exists():
                     _backup_if_exists(dst_hooks)
-                shutil.copy2(src_hooks, dst_hooks)
+                hooks_text = _render_hooks_json(src_hooks, ai_room.path)
+                dst_hooks.write_text(hooks_text, encoding="utf-8")
                 self.created.append(".agents/hooks.json")
 
         # Podkatalogi Zespołu AI do powołania
@@ -1203,6 +1275,7 @@ created: {time.strftime('%Y-%m-%d')}
                                     raw_md,
                                     self.options.agent_names or DEFAULT_AGENT_NAMES,
                                     self.options.user_name,
+                                    instance_name=config.system.instance_name,
                                 )
                                 dst_f.write_text(personalized, encoding="utf-8")
                             else:
@@ -1216,8 +1289,9 @@ def _personalize_role_markdown(
     text: str,
     agent_names: Dict[str, str],
     user_name: str,
+    instance_name: str = "LAB",
 ) -> str:
-    """Podmienia domyślne imiona agentów oraz właściciela w kopiowanych kontraktach Role/*/AGENT.md."""
+    """Podmienia domyślne imiona agentów, właściciela i nazwę instancji w kopiowanych kontraktach Role/*/AGENT.md."""
     out = text
     for role_key, default_name in DEFAULT_AGENT_NAMES.items():
         custom_name = (agent_names.get(role_key) or default_name).strip()
@@ -1228,6 +1302,9 @@ def _personalize_role_markdown(
     if clean_user:
         for old_owner in ("Zbigniewa", "Zbigniewem", "Zbigniewowi", "Zbigniew"):  # QG2-IGNORE
             out = re.sub(rf"\b{old_owner}\b", clean_user, out)
+    clean_inst = (instance_name or "").strip()
+    if clean_inst and clean_inst != "LAB":
+        out = re.sub(r"(?<![\w.-])\bLAB\b(?![\w.-])", clean_inst, out)
     return out
 
 
@@ -1757,10 +1834,7 @@ def update_engine(
 
             hooks_dst = target / ".agents" / "hooks.json"
             if src_hooks is not None and (provider_norm == "antigravity" or hooks_dst.is_file()):
-                hooks_text = src_hooks.read_text(encoding="utf-8")
-                if ai_room.path != "08 Zespół AI":
-                    hooks_text = hooks_text.replace("08 Zespół AI/Skrypty/", f"{ai_room.path}/Skrypty/")
-                json.loads(hooks_text)
+                hooks_text = _render_hooks_json(src_hooks, ai_room.path)
                 hooks_dst.parent.mkdir(parents=True, exist_ok=True)
                 existing_hooks = hooks_dst.read_text(encoding="utf-8") if hooks_dst.is_file() else None
                 if existing_hooks != hooks_text:

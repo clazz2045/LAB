@@ -409,6 +409,44 @@ class TestCheckpointIntegration(unittest.TestCase):
         self.assertIsNotNone(fb)
         self.assertEqual(fb.limit, 150_000)
 
+    def test_format_session_and_report_headers_use_instance_name(self) -> None:
+        from lab_core.telemetry import (
+            SessionSummary,
+            TelemetryReport,
+            UsageTotals,
+            format_session_summary,
+            format_telemetry_report,
+        )
+
+        usage = UsageTotals(input_tokens=100, cache_read_tokens=200, output_tokens=50, planner_calls=1, peak_context_tokens=300)
+        summary = SessionSummary(
+            session_id="sess-1",
+            session_date="2026-12-16",
+            transcript_path="/tmp/t.jsonl",
+            subagents_count=0,
+            subagent_ids=(),
+            main=usage,
+            subagents=UsageTotals(),
+            total=usage,
+        )
+        rendered_summary = format_session_summary(summary, instance_name="Fabryka")
+        self.assertIn("Fabryka • PODSUMOWANIE ZUŻYCIA SESJI", rendered_summary)
+        self.assertNotIn("LAB 3.0 • PODSUMOWANIE", rendered_summary)
+
+        report = TelemetryReport(
+            date_from="2026-12-15",
+            date_to="2026-12-16",
+            days=(),
+            sessions_count=0,
+            subagents_count=0,
+            main=UsageTotals(),
+            subagents=UsageTotals(),
+            total=UsageTotals(),
+        )
+        rendered_report = format_telemetry_report(report, instance_name="Fabryka")
+        self.assertIn("Fabryka • RAPORT TELEMETRII", rendered_report)
+        self.assertNotIn("LAB 3.0 • RAPORT", rendered_report)
+
 
 if __name__ == "__main__":
     unittest.main()

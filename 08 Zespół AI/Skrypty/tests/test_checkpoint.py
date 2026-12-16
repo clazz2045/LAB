@@ -26,8 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from checkpoint import (
     ComplianceAnnotationRequired,
+    EmptyAgendaThreadsError,
     HandoffValidationError,
     SessionCheckpoint,
+    count_agenda_thread_entries,
     extract_handoff_from_log_content,
     main as checkpoint_main,
     validate_handoff,
@@ -222,6 +224,140 @@ class TestCheckpointHandoffExecution(unittest.TestCase):
             self.assertEqual(ret, 0)
             out = json.loads(buf.getvalue())
             self.assertEqual(out.get("handoff"), concrete)
+
+
+class TestCheckpointEmptyAgendaGuard(unittest.TestCase):
+    """Testy blokady checkpointu przy pustej sekcji głównych wątków w Agendzie Roboczej."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        shutil.copy2(find_vault_root() / "lab.config.toml", self.tmp / "lab.config.toml")
+        self.cfg = ConfigManager(vault_root=self.tmp)
+        (self.tmp / self.cfg.get_room_by_role("governance-and-engine").path / "Dzienniki Sesji").mkdir(
+            parents=True, exist_ok=True
+        )
+        self.ws_dir = self.tmp / self.cfg.get_room_by_role("daily-workbench").path
+        self.ws_dir.mkdir(parents=True, exist_ok=True)
+        patcher = patch.dict(os.environ, {"HOME": str(self.tmp)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("LAB_TRANSCRIPT_PATH", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+            os.environ.pop(key, None)
+        proj = self.tmp / ".claude" / "projects" / "proj"
+        proj.mkdir(parents=True)
+        self.clean_tr = proj / "clean_transcript.jsonl"
+        self.clean_tr.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Witaj"}) + "\n" +
+            json.dumps({"step_index": 1, "source": "MODEL", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "research"}}]}) + "\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_agenda(self, threads_body: str) -> Path:
+        agenda_path = self.ws_dir / "2026-12-10 – Agenda Robocza.md"
+        agenda_path.write_text(
+            "# Agenda Robocza\n\n"
+            "## 🎯 Główne Wątki Robocze na Dziś\n"
+            f"{threads_body}\n"
+            "## ✍️ Dosłowny Zapis Porannych Myśli\n",
+            encoding="utf-8",
+        )
+        return agenda_path
+
+    def test_count_agenda_thread_entries_edge_cases(self) -> None:
+        self.assertEqual(count_agenda_thread_entries(""), 0)
+        self.assertEqual(count_agenda_thread_entries("\n<!-- - [ ] zakomentowany -->\n---\n- [ ]\n"), 0)
+        self.assertEqual(count_agenda_thread_entries("- [ ] Otwarte\n- [x] Zamknięte\n- Zwykły punkt\n"), 3)
+
+    def test_empty_threads_section_blocks_with_exit_1(self) -> None:
+        self._write_agenda("\n<!-- brak wpisów -->\n---\n")
+        concrete = "Weryfikacja blokady pustej sekcji głównych wątków w Agendzie Roboczej"
+        test_args = [
+            "checkpoint.py",
+            "--vault-root",
+            str(self.tmp),
+            "--transcript-path",
+            str(self.clean_tr),
+            "--handoff",
+            concrete,
+        ]
+        with patch.object(sys, "argv", test_args):
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                ret = checkpoint_main()
+        self.assertEqual(ret, 1)
+        self.assertIn(
+            "BLOKADA: Sekcja '🎯 Główne Wątki Robocze na Dziś' w Agendzie Roboczej jest pusta. "
+            "Uzupełnij ją przed checkpointem (lub użyj --force).",
+            err_buf.getvalue(),
+        )
+        logs_dir = self.tmp / self.cfg.get_room_by_role("governance-and-engine").path / "Dzienniki Sesji"
+        self.assertEqual(list(logs_dir.rglob("*.md")), [])
+
+    def test_non_empty_threads_section_succeeds(self) -> None:
+        concrete = "Weryfikacja poprawnego checkpointu z aktywnymi wątkami w Agendzie"
+        for body in ("- [x] Zakończony wątek\n", "- [ ] Otwarty wątek\n", "- Zwykły punkt roboczy\n"):
+            with self.subTest(body=body.strip()):
+                self._write_agenda(body)
+                test_args = [
+                    "checkpoint.py",
+                    "--vault-root",
+                    str(self.tmp),
+                    "--dry-run",
+                    "--transcript-path",
+                    str(self.clean_tr),
+                    "--json",
+                    "--handoff",
+                    concrete,
+                ]
+                with patch.object(sys, "argv", test_args):
+                    out_buf = io.StringIO()
+                    with patch("sys.stdout", out_buf):
+                        ret = checkpoint_main()
+                self.assertEqual(ret, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload.get("handoff"), concrete)
+
+    def test_empty_threads_section_with_force_succeeds(self) -> None:
+        self._write_agenda("\n")
+        concrete = "Weryfikacja pominięcia blokady pustej sekcji flagą --force w CLI"
+        test_args = [
+            "checkpoint.py",
+            "--vault-root",
+            str(self.tmp),
+            "--dry-run",
+            "--transcript-path",
+            str(self.clean_tr),
+            "--json",
+            "--force",
+            "--handoff",
+            concrete,
+        ]
+        with patch.object(sys, "argv", test_args):
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf):
+                ret = checkpoint_main()
+        self.assertEqual(ret, 0)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload.get("handoff"), concrete)
+
+    def test_session_log_uses_dynamic_instance_name(self) -> None:
+        cfg_file = self.tmp / "lab.config.toml"
+        cfg_txt = cfg_file.read_text(encoding="utf-8").replace('instance_name = "LAB"', 'instance_name = "Fabryka"', 1)
+        cfg_file.write_text(cfg_txt, encoding="utf-8")
+
+        cp = SessionCheckpoint(vault_root=self.tmp)
+        target_file, _, _ = cp.create_session_log(
+            slug="test-instance-name",
+            vault_status="ok",
+            dry_run=False,
+            handoff="Weryfikacja dynamicznej nazwy instancji w Dzienniku Sesji.",
+        )
+        log_text = target_file.read_text(encoding="utf-8")
+        self.assertIn("integralności skarbca Fabryka.", log_text)
+        self.assertNotIn("skarbca LAB 3.0", log_text)
 
 
 if __name__ == "__main__":

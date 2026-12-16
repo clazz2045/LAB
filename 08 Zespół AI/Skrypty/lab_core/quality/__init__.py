@@ -18,6 +18,7 @@ from .inspectors import (
     RoomsInspector,
     SkillsInspector,
     SubagentsPolicyInspector,
+    TestCoverageInspector,
     WorkshopAndThoughtsInspector,
     ZeroPipInspector,
 )
@@ -40,5 +41,6 @@ __all__ = [
     "PortabilityInspector",
     "EnginePurityInspector",
     "SkillsInspector",
+    "TestCoverageInspector",
     "ZeroPipInspector",
 ]

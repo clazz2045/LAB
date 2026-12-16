@@ -90,6 +90,20 @@ class TestSubagentFastPath(unittest.TestCase):
 
         self.assertTrue(is_subagent_session(str(self.transcript)))
 
+    def test_coordinator_with_incoming_messages_json_is_not_subagent(self) -> None:
+        """Sesja główna (USER_EXPLICIT w kroku 0) z odpowiedziami subagentów w messages/ nie jest subagentem."""
+        line0 = {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Witaj"}
+        self.transcript.write_text(json.dumps(line0) + "\n", encoding="utf-8")
+        msg_file = self.messages_dir / "reply_subagent.json"
+        msg_file.write_text(json.dumps({"sender": "sub-123", "content": "destylat"}), encoding="utf-8")
+
+        self.assertFalse(is_subagent_session(str(self.transcript)))
+        res = evaluate_pre_tool({
+            "toolCall": {"name": "write_file", "args": {"Path": "08 Zespół AI/Skrypty/lab_core/test.py"}},
+            "transcriptPath": str(self.transcript),
+        })
+        self.assertEqual(res.get("decision"), "deny")
+
     def test_subagent_always_allowed_even_for_guarded_tools(self) -> None:
         line0 = {
             "step_index": 0,
@@ -969,6 +983,375 @@ class TestSensitivePathGuard(unittest.TestCase):
         )
         self.assertFalse(safe)
         self.assertIsNone(reason_ok)
+
+
+class TestCoordinatorKnowledgeReadOptionA(unittest.TestCase):
+    """Testy Opcji A: konfigurowalny odczyt Read-Only pokoi wiedzy oraz limit linii i odczytów."""
+
+    def setUp(self) -> None:
+        self.temp_vault = Path(tempfile.mkdtemp(prefix="lab_opt_a_test_"))
+        self.state_file = self.temp_vault / "read_state.json"
+        self.coord_transcript = self.temp_vault / "coord_transcript.jsonl"
+        self.coord_transcript.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "Start"}) + "\n",
+            encoding="utf-8",
+        )
+        reset_coordinator_read_counter(state_file=self.state_file)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.temp_vault, ignore_errors=True)
+
+    def _write_config(
+        self,
+        *,
+        enabled: bool,
+        read_limit: int = 5,
+        max_lines: int = 250,
+        inbox_dir: str = "01 Skrzynka",
+        kb_dir: str = "05 Baza Wiedzy",
+        assets_dir: str = "06 Zasoby",
+    ) -> None:
+        for d in (
+            inbox_dir,
+            "02 Warsztat",
+            "03 Projekty",
+            "04 Operacje",
+            kb_dir,
+            assets_dir,
+            "07 Bazy Danych",
+            "08 Zespół AI",
+        ):
+            (self.temp_vault / d).mkdir(parents=True, exist_ok=True)
+
+        toml_text = f"""
+[system]
+id = "lab-test"
+instance_name = "LAB"
+version = "3.0.0"
+language = "pl"
+timezone = "Europe/Warsaw"
+
+[storage]
+root_var = "VAULT_ROOT"
+relative_mode = true
+root_indicator = "lab.config.toml"
+
+[coordinator_guard]
+knowledge_readonly_enabled = {"true" if enabled else "false"}
+coordinator_read_limit = {read_limit}
+knowledge_read_max_lines = {max_lines}
+
+[rooms.r01_inbox]
+id = "r01_inbox"
+code = "01"
+role = "ingestion"
+policy = "drain-to-zero"
+name = "Skrzynka"
+path = "{inbox_dir}"
+color = "#bf616a"
+
+[rooms.r02_workshop]
+id = "r02_workshop"
+code = "02"
+role = "daily-workbench"
+policy = "daily-journal-wip"
+name = "Warsztat"
+path = "02 Warsztat"
+color = "#d19a66"
+
+[rooms.r03_projects]
+id = "r03_projects"
+code = "03"
+role = "active-projects"
+policy = "bounded-initiatives"
+name = "Projekty"
+path = "03 Projekty"
+color = "#61afef"
+
+[rooms.r04_operations]
+id = "r04_operations"
+code = "04"
+role = "lifecycle-routines"
+policy = "continuous-responsibilities"
+name = "Operacje"
+path = "04 Operacje"
+color = "#2982db"
+
+[rooms.r05_knowledge]
+id = "r05_knowledge"
+code = "05"
+role = "atomic-synthesis-and-research"
+policy = "evergreen-and-research"
+name = "Baza Wiedzy"
+path = "{kb_dir}"
+color = "#98c379"
+
+[rooms.r06_assets]
+id = "r06_assets"
+code = "06"
+role = "reference-and-assets"
+policy = "reference-archive"
+name = "Zasoby"
+path = "{assets_dir}"
+color = "#b48ead"
+
+[rooms.r07_databases]
+id = "r07_databases"
+code = "07"
+role = "sqlite-relational"
+policy = "read-heavy-wal"
+name = "Bazy Danych"
+path = "07 Bazy Danych"
+color = "#b57a86"
+
+[rooms.r08_aiteam]
+id = "r08_aiteam"
+code = "08"
+role = "governance-and-engine"
+policy = "ai-orchestration"
+name = "Zespół AI"
+path = "08 Zespół AI"
+color = "#c678dd"
+
+[ai_team.coordinator]
+role_key = "coordinator"
+role = "Koordynator Zespołu AI"
+assigned_name = "Adam"
+
+[ai_team.governance_qa]
+role_key = "auditor"
+role = "Niezależny Główny Audytor i Jakość"
+assigned_name = "Ada"
+
+[presentation]
+theme_preset = "github-light"
+font_sans = "sans-serif"
+font_mono = "monospace"
+"""
+        (self.temp_vault / "lab.config.toml").write_text(toml_text.strip() + "\n", encoding="utf-8")
+
+    def test_knowledge_rooms_allowed_when_enabled_even_with_custom_room_paths(self) -> None:
+        self._write_config(
+            enabled=True,
+            read_limit=5,
+            max_lines=250,
+            inbox_dir="Inbox_Custom",
+            kb_dir="KB_Custom",
+            assets_dir="Assets_Custom",
+        )
+        files = [
+            "Inbox_Custom/notatka.md",
+            "KB_Custom/MOC.md",
+            "Assets_Custom/Notatki/artykul.md",
+        ]
+        for rel in files:
+            (self.temp_vault / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.temp_vault / rel).write_text("linia 1\nlinia 2\n", encoding="utf-8")
+
+        for rel in files:
+            reset_coordinator_read_counter(state_file=self.state_file)
+            res = evaluate_pre_tool(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": rel}},
+                    "transcriptPath": str(self.coord_transcript),
+                },
+                vault_root=self.temp_vault,
+                state_file=self.state_file,
+            )
+            self.assertEqual(res.get("decision"), "allow", f"Powinien zezwolić na odczyt {rel}")
+
+    def test_knowledge_rooms_blocked_when_disabled(self) -> None:
+        self._write_config(enabled=False, read_limit=2, max_lines=250)
+        files = [
+            "01 Skrzynka/notatka.md",
+            "05 Baza Wiedzy/MOC.md",
+            "06 Zasoby/Notatki/artykul.md",
+        ]
+        for rel in files:
+            (self.temp_vault / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.temp_vault / rel).write_text("linia 1\n", encoding="utf-8")
+
+        for rel in files:
+            reset_coordinator_read_counter(state_file=self.state_file)
+            res = evaluate_pre_tool(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": rel}},
+                    "transcriptPath": str(self.coord_transcript),
+                },
+                vault_root=self.temp_vault,
+                state_file=self.state_file,
+            )
+            self.assertEqual(res.get("decision"), "deny", f"Powinien zablokować {rel} przy fladze false")
+            self.assertEqual(res.get("reason"), DENY_REASON_READ_WHITELIST)
+
+    def test_knowledge_line_limit_enforced_and_allows_bounded_ranges(self) -> None:
+        self._write_config(enabled=True, read_limit=5, max_lines=250)
+        exact_file = self.temp_vault / "06 Zasoby" / "exact_250.md"
+        exact_file.write_text("\n".join(f"L{i}" for i in range(1, 251)) + "\n", encoding="utf-8")
+
+        large_file = self.temp_vault / "06 Zasoby" / "large_300.md"
+        large_file.write_text("\n".join(f"L{i}" for i in range(1, 301)) + "\n", encoding="utf-8")
+
+        # 250 linii bez StartLine/EndLine -> allow
+        res_exact = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "06 Zasoby/exact_250.md"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_exact.get("decision"), "allow")
+
+        # 300 linii bez zakresu -> deny z liczbą linii i instrukcją
+        res_no_range = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "06 Zasoby/large_300.md"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_no_range.get("decision"), "deny")
+        self.assertIn("300", res_no_range.get("reason", ""))
+        self.assertIn("StartLine", res_no_range.get("reason", ""))
+        self.assertIn("EndLine", res_no_range.get("reason", ""))
+
+        # Tylko StartLine bez EndLine -> deny
+        res_partial = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "06 Zasoby/large_300.md", "StartLine": 1}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_partial.get("decision"), "deny")
+
+        # Zakres 251 linii (1..251) -> deny
+        res_too_wide = evaluate_pre_tool(
+            {
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": "06 Zasoby/large_300.md", "StartLine": 1, "EndLine": 251},
+                },
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_too_wide.get("decision"), "deny")
+        self.assertIn("300", res_too_wide.get("reason", ""))
+        self.assertIn("250", res_too_wide.get("reason", ""))
+
+        # Niepoprawny zakres (StartLine > EndLine) -> deny
+        res_invalid_range = evaluate_pre_tool(
+            {
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": "06 Zasoby/large_300.md", "StartLine": 50, "EndLine": 10},
+                },
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_invalid_range.get("decision"), "deny")
+
+        # Dokładnie 250 linii (1..250) -> allow
+        res_ok_range = evaluate_pre_tool(
+            {
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": "06 Zasoby/large_300.md", "StartLine": 1, "EndLine": 250},
+                },
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_ok_range.get("decision"), "allow")
+
+    def test_configurable_read_limit_of_5(self) -> None:
+        self._write_config(enabled=True, read_limit=5, max_lines=250)
+        kb_file = self.temp_vault / "05 Baza Wiedzy" / "atom.md"
+        kb_file.write_text("# Atom\n", encoding="utf-8")
+
+        for i in range(5):
+            res = evaluate_pre_tool(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": "05 Baza Wiedzy/atom.md"}},
+                    "transcriptPath": str(self.coord_transcript),
+                },
+                vault_root=self.temp_vault,
+                state_file=self.state_file,
+            )
+            self.assertEqual(res.get("decision"), "allow", f"Odczyt nr {i + 1} powinien przejść")
+
+        res_6 = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "05 Baza Wiedzy/atom.md"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_6.get("decision"), "deny")
+        self.assertIn("Wykorzystano limit 5 odczytów w sesji głównej", res_6.get("reason", ""))
+
+    def test_no_regression_on_code_writes_and_prefix_traversal(self) -> None:
+        self._write_config(enabled=True, read_limit=5, max_lines=250)
+        (self.temp_vault / "06 Zasoby" / "helper.py").write_text("print(1)\n", encoding="utf-8")
+        (self.temp_vault / "05 Baza Wiedzy" / "cache.db").write_text("", encoding="utf-8")
+        (self.temp_vault / "05 Baza Wiedzy_backup").mkdir(parents=True, exist_ok=True)
+        (self.temp_vault / "05 Baza Wiedzy_backup" / "sekret.md").write_text("x\n", encoding="utf-8")
+
+        # Kod .py w pokoju wiedzy nadal zablokowany
+        res_py = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "06 Zasoby/helper.py"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_py.get("decision"), "deny")
+        self.assertEqual(res_py.get("reason"), DENY_REASON_READ_CODE)
+
+        # Baza .db w pokoju wiedzy nadal zablokowana
+        res_db = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "05 Baza Wiedzy/cache.db"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_db.get("decision"), "deny")
+
+        # Zapis do pokoju wiedzy nadal zablokowany
+        res_write = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "write_file", "args": {"Path": "05 Baza Wiedzy/nowy.md", "Content": "x"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_write.get("decision"), "deny")
+        self.assertEqual(res_write.get("reason"), DENY_REASON_WRITE)
+
+        # Katalog o wspólnym prefiksie spoza pokoju wiedzy nadal zablokowany
+        res_prefix = evaluate_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "05 Baza Wiedzy_backup/sekret.md"}},
+                "transcriptPath": str(self.coord_transcript),
+            },
+            vault_root=self.temp_vault,
+            state_file=self.state_file,
+        )
+        self.assertEqual(res_prefix.get("decision"), "deny")
+        self.assertEqual(res_prefix.get("reason"), DENY_REASON_READ_WHITELIST)
 
 
 if __name__ == "__main__":

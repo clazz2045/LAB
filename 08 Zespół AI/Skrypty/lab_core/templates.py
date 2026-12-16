@@ -254,3 +254,24 @@ Gdy środowisko CLI nie obsługuje slash-komend (`/checkpoint`) ani skilli (`$ch
 - **Telemetria (statusline):** `PYTHONPATH="{ai_room_path}/Skrypty" python3 -W ignore::RuntimeWarning:runpy -m lab_core.telemetry --statusline`
 - **Zamknięcie sesji (checkpoint):** `python3 "{ai_room_path}/Skrypty/checkpoint.py"`
 """
+
+
+def _generate_agent_entrypoint(config: ConfigManager, filename: str, env_label: str) -> str:
+    """Generuje lekki plik wskaźnikowy odsyłający do kanonicznego AGENTS.md."""
+    inst_name = config.system.instance_name
+    return (
+        f"# {filename} - {inst_name} ({env_label} Entrypoint)\n\n"
+        f"Główny kanoniczny kontrakt wejściowy środowiska **{inst_name}** znajduje się w pliku `AGENTS.md`.\n"
+        f"Przed rozpoczęciem pracy w każdej sesji przeczytaj `AGENTS.md` i stosuj wszystkie zawarte tam reguły.\n"
+    )
+
+
+def generate_claude_entrypoint(config: ConfigManager) -> str:
+    """Generuje lekki wskaźnik CLAUDE.md dla Claude Code."""
+    return _generate_agent_entrypoint(config, "CLAUDE.md", "Claude Code")
+
+
+def generate_gemini_entrypoint(config: ConfigManager) -> str:
+    """Generuje lekki wskaźnik GEMINI.md dla Gemini CLI / Antigravity."""
+    return _generate_agent_entrypoint(config, "GEMINI.md", "Gemini CLI / Antigravity")
+

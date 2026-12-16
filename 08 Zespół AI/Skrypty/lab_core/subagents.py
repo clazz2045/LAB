@@ -71,6 +71,9 @@ MASTER_DB_NAME = "lab_master.db"
 
 _SENDER_RE = re.compile(r"\bsender=(\S+)")
 _BODY_RE = re.compile(r"\bcontent=(.*?)(?:\n?</SYSTEM_MESSAGE>\s*)?$", re.DOTALL)
+_MSG_HEADER_RE = re.compile(r"^[ \t]*\[Message\][^\n]*?\bsender=(\S+)[^\n]*?\bcontent=", re.MULTILINE)
+_END_SYS_TAG_RE = re.compile(r"\r?\n?</SYSTEM_MESSAGE>(?=[ \t]*(?:\r?\n|$))")
+_NEXT_MSG_RE = re.compile(r"(?:\r?\n)(?:<SYSTEM_MESSAGE>\r?\n)?\[Message\]\s+timestamp=\S+\s+sender=")
 _VERDICT_RE = re.compile(r"quality\s+gate\s*:?\s*(pass|fail)\b", re.IGNORECASE)
 
 
@@ -159,11 +162,72 @@ def _is_system_message(step: Dict[str, Any]) -> bool:
     return step.get("source") == "SYSTEM" and str(step.get("type", "")).upper() == "SYSTEM_MESSAGE"
 
 
+def _collect_strings(val: Any, out: List[str]) -> None:
+    """Rekurencyjnie zbiera niepuste stringi z zagnieżdżonych struktur dict/list."""
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+    elif isinstance(val, list):
+        for item in val:
+            _collect_strings(item, out)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _collect_strings(v, out)
+
+
+def _iter_tool_response_texts(step: Dict[str, Any]) -> List[str]:
+    """Zwraca teksty z pól toolResponse/tool_response w kroku MODEL (na poziomie kroku i tool_calls)."""
+    if step.get("source") != "MODEL":
+        return []
+    out: List[str] = []
+    for key in ("toolResponse", "tool_response"):
+        if key in step:
+            _collect_strings(step.get(key), out)
+    calls = step.get("tool_calls")
+    if isinstance(calls, list):
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            for key in ("toolResponse", "tool_response"):
+                if key in tc:
+                    _collect_strings(tc.get(key), out)
+    return out
+
+
+def _extract_message_bodies_from_text(text: str, subagent_id: str) -> List[str]:
+    """Wyciąga treści bloków `[Message] ... sender=<subagent_id> ... content=...` bez tagu `</SYSTEM_MESSAGE>`."""
+    bodies: List[str] = []
+    pos = 0
+    while pos < len(text):
+        m = _MSG_HEADER_RE.search(text, pos)
+        if not m:
+            break
+        rest_start = m.end()
+        rest = text[rest_start:]
+        end_pos = len(rest)
+        end_tag = _END_SYS_TAG_RE.search(rest)
+        if end_tag and end_tag.start() < end_pos:
+            end_pos = end_tag.start()
+        next_msg = _NEXT_MSG_RE.search(rest)
+        if next_msg and next_msg.start() < end_pos:
+            end_pos = next_msg.start()
+        if m.group(1) == subagent_id:
+            bodies.append(rest[:end_pos])
+        if end_tag and end_tag.start() == end_pos:
+            pos = rest_start + end_tag.end()
+        else:
+            pos = rest_start + end_pos
+    return bodies
+
+
 def _extract_system_message_body(step: Dict[str, Any], subagent_id: str) -> Optional[str]:
     """Zwraca treść (body) wiadomości systemowej od subagent_id lub None."""
     if not _is_system_message(step):
         return None
     content = str(step.get("content", ""))
+    bodies = _extract_message_bodies_from_text(content, subagent_id)
+    if bodies:
+        return bodies[-1]
     m = _SENDER_RE.search(content)
     if not m or m.group(1) != subagent_id:
         return None
@@ -171,27 +235,44 @@ def _extract_system_message_body(step: Dict[str, Any], subagent_id: str) -> Opti
     return body_m.group(1) if body_m else content
 
 
+def _extract_step_message_bodies(step: Dict[str, Any], subagent_id: str) -> List[str]:
+    """Zwraca treści wiadomości od subagent_id z kroku SYSTEM_MESSAGE lub toolResponse w kroku MODEL."""
+    if _is_system_message(step):
+        content = str(step.get("content", ""))
+        bodies = _extract_message_bodies_from_text(content, subagent_id)
+        if bodies:
+            return bodies
+        legacy = _extract_system_message_body(step, subagent_id)
+        return [legacy] if legacy is not None else []
+    if step.get("source") == "MODEL":
+        out: List[str] = []
+        for resp_text in _iter_tool_response_texts(step):
+            out.extend(_extract_message_bodies_from_text(resp_text, subagent_id))
+        return out
+    return []
+
+
 def find_bound_message(steps: List[Dict[str, Any]], subagent_id: str, text: str) -> Optional[int]:
-    """Zwraca indeks kroku wiadomości systemowej od subagent_id, której treść zawiera identyczny destylat."""
+    """Zwraca indeks kroku (SYSTEM_MESSAGE lub toolResponse w MODEL) od subagent_id zawierającego identyczny destylat."""
     want = normalize_distillate(text)
     if not want:
         return None
     for i, step in enumerate(steps):
-        body = _extract_system_message_body(step, subagent_id)
-        if body is not None and want in normalize_distillate(body):
-            return i
+        for body in _extract_step_message_bodies(step, subagent_id):
+            if want in normalize_distillate(body):
+                return i
     return None
 
 
 def find_latest_subagent_message(transcripts: List[Path], subagent_id: str) -> Optional[str]:
-    """Wyszukuje najnowszą wiadomość systemową od subagent_id w transkryptach rodzica."""
+    """Wyszukuje najnowszą wiadomość od subagent_id (SYSTEM_MESSAGE lub toolResponse w MODEL) w transkryptach rodzica."""
     for tpath in transcripts:
         for fpath in transcript_files(tpath):
             steps = list(iter_steps(fpath))
             for step in reversed(steps):
-                body = _extract_system_message_body(step, subagent_id)
-                if body is not None:
-                    return normalize_distillate(body)
+                bodies = _extract_step_message_bodies(step, subagent_id)
+                if bodies:
+                    return normalize_distillate(bodies[-1])
     return None
 
 
@@ -421,6 +502,7 @@ def validate_skill_argument(
     shelf_skills = discover_skills(root, config=config)
     valid_slugs: set[str] = set()
     role_available_slugs: set[str] = set()
+    shelf_roles_by_key: Dict[str, set[str]] = {}
 
     for sm in shelf_skills:
         if not sm.valid:
@@ -429,13 +511,18 @@ def validate_skill_argument(
         if not slug_norm:
             continue
         valid_slugs.add(slug_norm)
-        if sm.name:
-            valid_slugs.add(normalize_nfc(sm.name).strip().lower())
+        name_norm = normalize_nfc(sm.name).strip().lower() if sm.name else ""
+        if name_norm:
+            valid_slugs.add(name_norm)
         skill_roles = {
             normalize_nfc(part).strip().lower()
             for part in str(sm.role or "").split(",")
             if part.strip()
         }
+        if skill_roles:
+            shelf_roles_by_key.setdefault(slug_norm, set()).update(skill_roles)
+            if name_norm:
+                shelf_roles_by_key.setdefault(name_norm, set()).update(skill_roles)
         if skill_roles & role_keys:
             role_available_slugs.add(slug_norm)
 
@@ -477,6 +564,15 @@ def validate_skill_argument(
             raw_skill,
             f"Nieznany skill '{raw_skill}' (brak w rejestrze skilli skarbca i środowiska). "
             "Podaj istniejący slug lub '--skill none'.",
+        )
+
+    declared_roles = shelf_roles_by_key.get(skill_norm)
+    if declared_roles and not (declared_roles & role_keys):
+        roles_label = ", ".join(sorted(declared_roles))
+        print(
+            f"[subagent_gate] UWAGA (cross-role): skill '{raw_skill}' deklaruje rolę '{roles_label}', "
+            f"inną niż '{agent_name}'.",
+            file=sys.stderr,
         )
 
     return True, raw_skill, None
@@ -854,6 +950,49 @@ def format_skills_report_table(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def list_skills_index(
+    vault_root: Optional[Path] = None,
+    role: str = "",
+) -> List[Dict[str, str]]:
+    """Zwraca lekki indeks skilli z półki (slug, role, description, path) do odkrywania w locie."""
+    root = Path(vault_root).resolve() if vault_root else find_vault_root()
+    config = ConfigManager(vault_root=root)
+    shelf_skills = discover_skills(root, config=config)
+
+    role_filter = normalize_nfc(str(role or "")).strip()
+    role_keys = _resolve_role_keys(config, role_filter, role_filter) if role_filter else set()
+
+    items: List[Dict[str, str]] = []
+    for sm in shelf_skills:
+        if not sm.has_skill_file or not sm.valid:
+            continue
+        if role_keys:
+            skill_roles = {
+                normalize_nfc(part).strip().lower()
+                for part in str(sm.role or "").split(",")
+                if part.strip()
+            }
+            if not (skill_roles & role_keys):
+                continue
+        items.append({
+            "slug": sm.slug,
+            "role": sm.role,
+            "description": sm.description,
+            "path": sm.path,
+        })
+    return items
+
+
+def format_skills_index(items: List[Dict[str, str]]) -> str:
+    """Formatuje indeks skilli jako zwięzłe wiersze `slug | description | path`."""
+    if not items:
+        return "Brak dostępnych skilli dla podanych kryteriów."
+    return "\n".join(
+        f"{item['slug']} | {item['description']} | {item['path']}"
+        for item in items
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Bramka destylatu SAT subagentów (Reguła 8, fail-closed).")
     parser.add_argument("--agent", help="Identyfikator roli (role_key) lub imię subagenta (np. researcher, Klara)")
@@ -869,8 +1008,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--skill", default="", help="Slug użytego skilla (lub 'none' gdy żaden nie był użyty)")
     parser.add_argument("--project", default=None, help="Ścieżka katalogu projektu (opcjonalnie do weryfikacji skills_map)")
     parser.add_argument("--eval-skills", action="store_true", help="Tryb raportowy read-only: ewaluacja skuteczności skilli wg session_id")
+    parser.add_argument("--list-skills", action="store_true", help="Wypisz zwięzły indeks skilli (slug | description | path) do odczytu w locie")
+    parser.add_argument("--role", default="", help="Opcjonalny filtr roli dla --list-skills (np. engineer, Maks, designer)")
     parser.add_argument("--from", dest="from_date", default="2026-12-01", help="Dolna granica daty dla --eval-skills (domyślnie 2026-12-01)")
-    parser.add_argument("--json", action="store_true", help="Wypisz raport --eval-skills w formacie JSON")
+    parser.add_argument("--json", action="store_true", help="Wypisz raport --eval-skills lub --list-skills w formacie JSON")
     parser.add_argument("--db-path", default=None, help="Ścieżka do bazy SQLite (domyślnie lab_master.db z ConfigManager)")
     args = parser.parse_args(argv)
 
@@ -880,6 +1021,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
             print(format_skills_report_table(report))
+        return 0
+
+    if args.list_skills:
+        items = list_skills_index(role=args.role)
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        else:
+            print(format_skills_index(items))
         return 0
 
     if args.check_only:

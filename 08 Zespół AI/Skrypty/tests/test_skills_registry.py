@@ -153,25 +153,50 @@ class TestSkillsParserAndRegistry(unittest.TestCase):
             },
         )
 
-    def test_read_project_skill_config_prefers_plan_over_card(self) -> None:
+    def test_read_project_skill_config_ignores_plan_and_reads_canonical_cards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            proj = Path(tmp) / "PR-099 Test"
-            proj.mkdir()
+            root = Path(tmp)
+            proj = root / "03 Projekty" / "PR-099 Test"
+            proj.mkdir(parents=True)
             card = proj / "PR-099 Test.md"
             card.write_text("---\nproject_type: internal\nskill_mode: standard\n---\n", encoding="utf-8")
 
-            cfg_card_only = read_project_skill_config(proj, card_path=card)
-            self.assertEqual(cfg_card_only.project_type, "internal")
-            self.assertEqual(cfg_card_only.skill_mode, "standard")
-
+            # Gdy istnieje zarówno PR-*.md jak i PLAN.md, PLAN.md jest całkowicie ignorowany
             (proj / "PLAN.md").write_text(
                 "---\nproject_type: commercial\nskill_mode: custom\nskills_map:\n  designer: [ui-ux]\n---\n",
                 encoding="utf-8",
             )
-            cfg_with_plan = read_project_skill_config(proj, card_path=card)
-            self.assertEqual(cfg_with_plan.project_type, "commercial")
-            self.assertEqual(cfg_with_plan.skill_mode, "custom")
-            self.assertEqual(cfg_with_plan.skills_map, {"designer": ["ui-ux"]})
+            cfg_with_plan = read_project_skill_config(proj, vault_root=root)
+            self.assertEqual(cfg_with_plan.project_type, "internal")
+            self.assertEqual(cfg_with_plan.skill_mode, "standard")
+            self.assertEqual(cfg_with_plan.skills_map, {})
+            self.assertEqual(cfg_with_plan.source_file, "03 Projekty/PR-099 Test/PR-099 Test.md")
+
+            # Sam PLAN.md bez PR-*.md/OP-*.md nie jest rozpoznawany jako karta projektu
+            only_plan_dir = root / "03 Projekty" / "PR-098 Tylko Plan"
+            only_plan_dir.mkdir(parents=True)
+            (only_plan_dir / "PLAN.md").write_text(
+                "---\nproject_type: commercial\nskill_mode: custom\nskills_map:\n  designer: [ui-ux]\n---\n",
+                encoding="utf-8",
+            )
+            cfg_only_plan = read_project_skill_config(only_plan_dir, vault_root=root)
+            self.assertEqual(cfg_only_plan.project_type, "internal")
+            self.assertEqual(cfg_only_plan.skill_mode, "standard")
+            self.assertEqual(cfg_only_plan.skills_map, {})
+            self.assertIsNone(cfg_only_plan.source_file)
+
+            # Kanoniczna karta operacji OP-*.md jest rozpoznawana
+            op_dir = root / "04 Operacje" / "OP-012 Rutyna"
+            op_dir.mkdir(parents=True)
+            (op_dir / "OP-012 Rutyna.md").write_text(
+                "---\nproject_type: commercial\nskill_mode: custom\nskills_map:\n  engineer: [lab-python-architecture]\n---\n",
+                encoding="utf-8",
+            )
+            cfg_op = read_project_skill_config(op_dir, vault_root=root)
+            self.assertEqual(cfg_op.project_type, "commercial")
+            self.assertEqual(cfg_op.skill_mode, "custom")
+            self.assertEqual(cfg_op.skills_map, {"engineer": ["lab-python-architecture"]})
+            self.assertEqual(cfg_op.source_file, "04 Operacje/OP-012 Rutyna/OP-012 Rutyna.md")
 
 
 class TestProjectsAndBootstrapSkills(unittest.TestCase):
@@ -342,10 +367,9 @@ class TestSkillsInspector(unittest.TestCase):
             # Aktywny projekt odwołujący się do: shelf-skill (OK), env-only-skill (warn), missing-skill (error), engineer: [] (skip)
             p_act = root / "03 Projekty" / "PR-010 Test Custom"
             p_act.mkdir(parents=True)
-            (p_act / "PR-010 Test Custom.md").write_text("---\nid: PR-010\nstatus: active\n---\n", encoding="utf-8")
-            (p_act / "PLAN.md").write_text(
+            (p_act / "PR-010 Test Custom.md").write_text(
                 "---\n"
-                "type: project-plan\n"
+                "type: project\n"
                 "id: PR-010\n"
                 "status: active\n"
                 "project_type: commercial\n"
@@ -412,6 +436,124 @@ class TestSkillsInspector(unittest.TestCase):
             self.assertIn("maks", errors[0].message)
             self.assertIn("engineer", errors[0].message)
             self.assertEqual(ctx.stats.get("skill_consistency_errors"), 1)
+
+    def test_plan_md_without_canonical_card_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _build_minimal_vault(root)
+
+            # Sam PLAN.md (lub inny niekanoniczny plik .md) bez PR-*.md / OP-*.md nie jest kartą projektu
+            p_only_plan = root / "03 Projekty" / "PR-098 Tylko Plan"
+            p_only_plan.mkdir(parents=True)
+            (p_only_plan / "PLAN.md").write_text(
+                "---\nid: PR-098\nstatus: active\nskill_mode: custom\nskills_map:\n  designer: [ghost-skill]\n---\n",
+                encoding="utf-8",
+            )
+            (p_only_plan / "notatka.md").write_text(
+                "---\nstatus: active\nskill_mode: custom\nskills_map:\n  designer: [ghost-skill]\n---\n",
+                encoding="utf-8",
+            )
+
+            self.assertIsNone(SkillsInspector._find_project_card(p_only_plan))
+            self.assertFalse(SkillsInspector._is_project_active(p_only_plan, None))
+
+            ctx = QualityContext(vault_root=root, config=cfg)
+            SkillsInspector(env_search_dirs=[]).inspect(ctx)
+            self.assertEqual(ctx.findings, [])
+            self.assertEqual(ctx.stats["custom_skill_projects"], 0)
+
+            # Kanoniczna karta OP-*.md jest poprawnie rozpoznawana przez _find_project_card
+            op_dir = root / "04 Operacje" / "OP-005 Rutyna"
+            op_dir.mkdir(parents=True)
+            op_card = op_dir / "OP-005 Rutyna.md"
+            op_card.write_text("---\nid: OP-005\nstatus: active\n---\n", encoding="utf-8")
+            self.assertEqual(SkillsInspector._find_project_card(op_dir), op_card)
+            self.assertTrue(SkillsInspector._is_project_active(op_dir, op_card))
+
+    def test_skills_inspector_detects_missing_subdirs_and_skips_standalone_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _build_minimal_vault(root)
+            skills_dir = root / "08 Zespół AI" / "Skille"
+
+            # 1. Martwe odwołanie do scripts/search.py bez katalogu scripts/ -> warning
+            dead_dir = skills_dir / "dead-ref-skill"
+            dead_dir.mkdir(parents=True)
+            (dead_dir / "SKILL.md").write_text(
+                "---\nname: dead-ref-skill\ndescription: Test\nrole: designer\nsource: test\n---\n"
+                "Uruchom `python scripts/search.py query`.\n",
+                encoding="utf-8",
+            )
+
+            # 2. Świadoma adnotacja standalone (jak impeccable) -> brak ostrzeżenia
+            standalone_dir = skills_dir / "standalone-skill"
+            standalone_dir.mkdir(parents=True)
+            (standalone_dir / "SKILL.md").write_text(
+                "---\nname: standalone-skill\ndescription: Test\nrole: designer\nsource: test\n---\n"
+                "> **Lokalna instancja LAB (standalone `SKILL.md`):** katalogi `reference/` oraz `scripts/` "
+                "ze źródła upstream nie występują lokalnie. Nie uruchamiaj `scripts/cli`.\n",
+                encoding="utf-8",
+            )
+
+            # 3. Istniejący katalog scripts/ -> brak ostrzeżenia
+            ok_dir = skills_dir / "with-scripts"
+            (ok_dir / "scripts").mkdir(parents=True)
+            (ok_dir / "SKILL.md").write_text(
+                "---\nname: with-scripts\ndescription: Test\nrole: engineer\nsource: test\n---\n"
+                "Uruchom `python scripts/run.py`.\n",
+                encoding="utf-8",
+            )
+
+            ctx = QualityContext(vault_root=root, config=cfg)
+            SkillsInspector(env_search_dirs=[]).inspect(ctx)
+            warnings = [f for f in ctx.findings if f.category == "skills" and f.level == "warning"]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("dead-ref-skill", warnings[0].message)
+            self.assertIn("scripts/search.py", warnings[0].message)
+
+    def test_subagents_list_skills_cli_and_cross_role_warning(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        from lab_core.subagents import list_skills_index, main as subagents_main, validate_skill_argument
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _build_minimal_vault(root)
+            skills_dir = root / "08 Zespół AI" / "Skille"
+
+            for slug, role, desc in (
+                ("eng-skill", "engineer", "Architektura Pythona"),
+                ("des-skill", "designer", "System UI"),
+            ):
+                d = skills_dir / slug
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(
+                    f"---\nname: {slug}\ndescription: {desc}\nrole: {role}\nsource: lab\n---\n",
+                    encoding="utf-8",
+                )
+
+            all_items = list_skills_index(vault_root=root)
+            self.assertEqual([i["slug"] for i in all_items], ["des-skill", "eng-skill"])
+
+            eng_items = list_skills_index(vault_root=root, role="Maks")
+            self.assertEqual([i["slug"] for i in eng_items], ["eng-skill"])
+
+            out_buf = io.StringIO()
+            with patch("lab_core.subagents.find_vault_root", return_value=root), redirect_stdout(out_buf):
+                rc = subagents_main(["--list-skills", "--role", "designer"])
+            self.assertEqual(rc, 0)
+            self.assertIn("des-skill | System UI | 08 Zespół AI/Skille/des-skill/SKILL.md", out_buf.getvalue())
+            self.assertNotIn("eng-skill", out_buf.getvalue())
+
+            # Cross-role: Maks używa skilla designer -> ostrzeżenie na stderr, ale nadal dozwolone
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                ok, clean, err = validate_skill_argument(root, cfg, "engineer", "Maks", "des-skill")
+            self.assertTrue(ok)
+            self.assertEqual(clean, "des-skill")
+            self.assertIsNone(err)
+            self.assertIn("cross-role", err_buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -945,9 +945,35 @@ def generate_design_tokens_css(config: ConfigManager) -> str:
 
 
 # --- CLI Przełącznika Motywów (lab_core.themes) ---
-def list_themes() -> None:
+def _resolve_themes_instance_name(
+    vault_root: Optional[Path] = None,
+    instance_name: Optional[str] = None,
+) -> str:
+    if instance_name and instance_name.strip():
+        return instance_name.strip()
+    try:
+        from lab_core.config import ConfigManager
+        from lab_core.env import find_vault_root
+
+        v_root = Path(vault_root).resolve() if vault_root is not None else find_vault_root(Path(__file__).resolve())
+        cfg_file = v_root / "lab.config.toml"
+        if cfg_file.is_file():
+            cfg = ConfigManager.load(config_path=cfg_file, vault_root=v_root)
+            name = str(cfg.system.instance_name or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return "LAB"
+
+
+def list_themes(
+    vault_root: Optional[Path] = None,
+    instance_name: Optional[str] = None,
+) -> None:
+    inst = _resolve_themes_instance_name(vault_root=vault_root, instance_name=instance_name)
     print("=" * 65)
-    print("🎨 DOSTĘPNE MOTYWY DESIGN SYSTEMU LAB (Framework PZW):")
+    print(f"🎨 DOSTĘPNE MOTYWY DESIGN SYSTEMU {inst} (Framework PZW):")
     print("=" * 65)
     print("🌙 MOTYWY CIEMNE (DARK):")
     for key, data in THEME_PRESETS.items():
@@ -1125,7 +1151,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.list or (not args.theme and not args.mode):
-        list_themes()
+        list_themes(vault_root=args.vault_root)
         return 0
 
     return set_theme(args.theme, vault_root=args.vault_root, mode=args.mode)
@@ -1160,7 +1186,7 @@ def build_visual_configurator(
         for room in sorted(config.rooms.values(), key=lambda r: r.code)
     ]
     theme_cmd_names = {
-        key: f"Shell commands: LAB: Motyw {data['name']} ({'Jasny' if data.get('mode') == 'light' else 'Ciemny'})"
+        key: f"Shell commands: {instance_name}: Motyw {data['name']} ({'Jasny' if data.get('mode') == 'light' else 'Ciemny'})"
         for key, data in THEME_PRESETS.items()
     }
     active_theme = config.presentation.theme_preset

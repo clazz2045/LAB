@@ -921,6 +921,8 @@ class TestConfigPortability(unittest.TestCase):
             self.assertTrue(out_html.is_file())
             html_txt = out_html.read_text(encoding="utf-8")
             self.assertIn('"TestVault"', html_txt)
+            self.assertIn("Shell commands: TestVault: Motyw", html_txt)
+            self.assertNotIn("Shell commands: LAB: Motyw", html_txt)
             self.assertIn("08 Zespół AI/Skrypty/lab_core/themes.py", html_txt)
             self.assertNotIn("set_theme.py", html_txt)
 
@@ -931,6 +933,24 @@ class TestConfigPortability(unittest.TestCase):
             app_data = json.loads((vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
             self.assertEqual(app_data["theme"], "obsidian")
             self.assertIn("lab-design-tokens", app_data["enabledCssSnippets"])
+
+    def test_list_themes_uses_dynamic_instance_name(self):
+        import contextlib
+        import io
+        from lab_core.themes import list_themes
+
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            cfg_txt = (_root_dir / "lab.config.toml").read_text(encoding="utf-8")
+            cfg_txt = cfg_txt.replace('instance_name = "LAB"', 'instance_name = "Fabryka"', 1)
+            (vault / "lab.config.toml").write_text(cfg_txt, encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                list_themes(vault_root=vault)
+            output = buf.getvalue()
+            self.assertIn("DOSTĘPNE MOTYWY DESIGN SYSTEMU Fabryka (Framework PZW):", output)
+            self.assertNotIn("DESIGN SYSTEMU LAB", output)
 
     def test_set_theme_system_mode_preserves_palettes_and_generates_split_css(self):
         from lab_core.themes import set_theme
@@ -1117,6 +1137,115 @@ class TestConfigPortability(unittest.TestCase):
         for bad_hex in ("invalid", "#12", "#zzzzzz", ""):
             with self.assertRaises(ValueError):
                 wcag_contrast_ratio(bad_hex, "#ffffff")
+
+    def test_variant_b_entrypoints_env_settings_and_role_personalization(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "FabrykaVault"
+            result = install_lab_vault(
+                target_dir=target,
+                instance_name="Fabryka",
+                user_name="Janek",
+                call_sign="Jan",
+                theme_preset="dawn",
+                coordinator_name="Adam",
+                governance_name="Ada",
+                skip_preflight=True,
+                copy_engine=True,
+            )
+            self.assertTrue(result.success, f"Instalacja nie powiodła się: {result.error_message}")
+
+            # 1. Lekkie wskaźniki CLAUDE.md i GEMINI.md (3-6 linii, odsyłacz do AGENTS.md, dynamiczny instance_name)
+            for filename in ("CLAUDE.md", "GEMINI.md"):
+                entry_path = target / filename
+                self.assertTrue(entry_path.is_file(), f"Brak pliku {filename}")
+                lines = entry_path.read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(lines), 3, f"{filename} jest zbyt krótki")
+                self.assertLessEqual(len(lines), 6, f"{filename} jest zbyt długi")
+                content = "\n".join(lines)
+                self.assertIn("Fabryka", content)
+                self.assertIn("AGENTS.md", content)
+
+            # 2. Bazowe konfiguracje .claude/settings.json i .gemini/settings.json
+            claude_cfg_path = target / ".claude" / "settings.json"
+            self.assertTrue(claude_cfg_path.is_file())
+            claude_cfg = json.loads(claude_cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(claude_cfg["env"]["DISABLE_TELEMETRY"], "1")
+            self.assertEqual(claude_cfg["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+            self.assertIn("Read(.env*)", claude_cfg["permissions"]["deny"])
+            self.assertFalse((target / ".claude" / "launch.json").exists())
+
+            gemini_cfg_path = target / ".gemini" / "settings.json"
+            self.assertTrue(gemini_cfg_path.is_file())
+            gemini_cfg = json.loads(gemini_cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(gemini_cfg["privacy"]["usageStatisticsEnabled"])
+            self.assertFalse(gemini_cfg["telemetry"]["enabled"])
+            self.assertFalse(gemini_cfg["telemetry"]["logPrompts"])
+
+            # 3. Personalizacja instance_name w Role/*/AGENT.md bez uszkodzenia nazw technicznych
+            kinga_md = (target / "08 Zespół AI" / "Role" / "Bazy Danych - Kinga" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Konstytucją Fabryka", kinga_md)
+            self.assertIn("Twarde reguły Fabryka", kinga_md)
+
+            maja_md = (target / "08 Zespół AI" / "Role" / "Design - Maja" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Fabryka Internal", maja_md)
+            self.assertIn("lab-obsidian-ui", maja_md)
+            self.assertIn("lab.config.toml", maja_md)
+
+            ada_md = (target / "08 Zespół AI" / "Role" / "Audytor - Ada" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("_Księga Governance LAB.md", ada_md)
+
+    def test_personalize_role_markdown_instance_name_boundaries(self):
+        from lab_core.installer import _personalize_role_markdown
+
+        sample = (
+            "Środowisko LAB korzysta z lab_core, lab.config.toml, lab_master.db, "
+            "lab-obsidian-ui, LAB-Installer.command oraz _Księga Governance LAB.md. "
+            "Twarde reguły LAB mają pierwszeństwo."
+        )
+        out = _personalize_role_markdown(sample, {}, "Marek", instance_name="Fabryka")
+        self.assertIn("Środowisko Fabryka", out)
+        self.assertIn("Twarde reguły Fabryka", out)
+        for preserved in (
+            "lab_core",
+            "lab.config.toml",
+            "lab_master.db",
+            "lab-obsidian-ui",
+            "LAB-Installer.command",
+            "_Księga Governance LAB.md",
+        ):
+            self.assertIn(preserved, out)
+
+    def test_copy_engine_components_hooks_dynamic_ai_room_path(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "CustomRoomVault"
+            cfg_toml = generate_initial_config_toml(instance_name="Fabryka", user_name="Jan")
+            cfg_toml = cfg_toml.replace('path = "08 Zespół AI"', 'path = "08 Sztab AI"')
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "lab.config.toml").write_text(cfg_toml, encoding="utf-8")
+
+            cfg_mgr = ConfigManager(config_path=target / "lab.config.toml", vault_root=target)
+            opts = InstallOptions(
+                target_dir=target,
+                instance_name="Fabryka",
+                user_name="Jan",
+                skip_preflight=True,
+                copy_engine=True,
+            )
+            installer = LabEngineInstaller(opts)
+            installer._copy_engine_components(cfg_mgr)
+
+            hooks_file = target / ".agents" / "hooks.json"
+            self.assertTrue(hooks_file.is_file())
+            hooks_txt = hooks_file.read_text(encoding="utf-8")
+            json.loads(hooks_txt)
+            self.assertIn("08 Sztab AI/Skrypty/", hooks_txt)
+            self.assertNotIn("08 Zespół AI/Skrypty/", hooks_txt)
 
 
 if __name__ == "__main__":

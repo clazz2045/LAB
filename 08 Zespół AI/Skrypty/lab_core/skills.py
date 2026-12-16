@@ -5,6 +5,7 @@ Standard inżynieryjny: 100% Python Standard Library. Zero zewnętrznych zależn
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ VALID_PROJECT_TYPES: frozenset[str] = frozenset({"internal", "commercial"})
 VALID_SKILL_MODES: frozenset[str] = frozenset({"standard", "custom"})
 REQUIRED_SKILL_FIELDS: Tuple[str, ...] = ("name", "description")
 RECOMMENDED_SKILL_FIELDS: Tuple[str, ...] = ("role", "source")
+CANONICAL_CARD_RE = re.compile(r"^(?:PR|OP)-\d+.*\.md$", re.IGNORECASE)
 
 
 @dataclass
@@ -53,7 +55,7 @@ class SkillMetadata:
 
 @dataclass
 class ProjectSkillConfig:
-    """Konfiguracja skilli odczytana z frontmattera projektu (PLAN.md lub karta projektu)."""
+    """Konfiguracja skilli odczytana z frontmattera kanonicznej karty projektu/operacji (PR-*.md lub OP-*.md)."""
 
     project_type: str = "internal"
     skill_mode: str = "standard"
@@ -385,56 +387,41 @@ def _read_skill_fields_from_file(md_path: Path) -> Tuple[Dict[str, Any], Dict[st
     return fm, skills_map
 
 
+def find_canonical_card(project_dir: Path) -> Optional[Path]:
+    """Zwraca ścieżkę do kanonicznej karty projektu/operacji (PR-*.md lub OP-*.md) w katalogu."""
+    proj_dir = Path(project_dir)
+    if not proj_dir.is_dir():
+        return None
+    for pattern in ("PR-*.md", "OP-*.md"):
+        for cand in sorted(proj_dir.glob(pattern)):
+            if cand.is_file() and CANONICAL_CARD_RE.match(cand.name):
+                return cand
+    for cand in sorted(proj_dir.iterdir(), key=lambda p: p.name.lower()):
+        if cand.is_file() and CANONICAL_CARD_RE.match(cand.name):
+            return cand
+    return None
+
+
 def read_project_skill_config(
     project_dir: Path,
     card_path: Optional[Path] = None,
     vault_root: Optional[Path] = None,
 ) -> ProjectSkillConfig:
-    """Odczytuje project_type, skill_mode i skills_map z PLAN.md (priorytet) lub karty projektu."""
+    """Odczytuje project_type, skill_mode i skills_map z kanonicznej karty projektu/operacji (PR-*.md lub OP-*.md)."""
     proj_dir = Path(project_dir).resolve()
-    plan_path = proj_dir / "PLAN.md"
+    resolved_card = card_path if card_path is not None else find_canonical_card(proj_dir)
 
-    resolved_card = card_path
-    if resolved_card is None and proj_dir.is_dir():
-        for cand in sorted(proj_dir.glob("PR-*.md")):
-            resolved_card = cand
-            break
-
-    plan_fm, plan_map = _read_skill_fields_from_file(plan_path)
-    card_fm, card_map = _read_skill_fields_from_file(resolved_card) if resolved_card else ({}, {})
-
-    # Wybierz źródło dla każdego pola: PLAN.md ma pierwszeństwo przed kartą PR-*.md
     raw_pt = ""
     raw_sm = ""
     skills_map: Dict[str, List[str]] = {}
     source_path: Optional[Path] = None
 
-    if "project_type" in plan_fm:
-        raw_pt = str(plan_fm.get("project_type", "")).strip()
-        source_path = plan_path
-    elif "project_type" in card_fm:
+    if resolved_card is not None and resolved_card.is_file():
+        card_fm, card_map = _read_skill_fields_from_file(resolved_card)
         raw_pt = str(card_fm.get("project_type", "")).strip()
-        source_path = resolved_card
-
-    if "skill_mode" in plan_fm:
-        raw_sm = str(plan_fm.get("skill_mode", "")).strip()
-        source_path = source_path or plan_path
-    elif "skill_mode" in card_fm:
         raw_sm = str(card_fm.get("skill_mode", "")).strip()
-        source_path = source_path or resolved_card
-
-    if "skills_map" in plan_fm or plan_map:
-        skills_map = plan_map
-        source_path = plan_path
-    elif "skills_map" in card_fm or card_map:
         skills_map = card_map
         source_path = resolved_card
-
-    if source_path is None:
-        if plan_path.is_file():
-            source_path = plan_path
-        elif resolved_card is not None and resolved_card.is_file():
-            source_path = resolved_card
 
     norm_pt = raw_pt.lower() if raw_pt else "internal"
     norm_sm = raw_sm.lower() if raw_sm else "standard"

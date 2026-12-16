@@ -14,6 +14,7 @@ ALLOWED_ENGINE_ENTRYPOINT_SCRIPTS = frozenset({
     "check_quality.py",
     "checkpoint.py",
     "drain_inbox.py",
+    "media_ingest.py",
     "projects.py",
     "rollover_agenda.py",
     "session_bootstrap.py",

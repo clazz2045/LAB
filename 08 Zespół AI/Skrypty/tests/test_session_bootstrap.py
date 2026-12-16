@@ -141,6 +141,8 @@ class TestSessionBootstrap(unittest.TestCase):
         self.assertIn("telemetry_statusline", data)
         self.assertIn("skills_eval_alert", data)
         self.assertEqual(data["skills_eval_alert"], [])
+        self.assertIn("last_handoff", data)
+        self.assertIsNone(data["last_handoff"])
         self.assertIn("ticket", data)
 
     def test_bootstrap_broken_exit_code_cli(self) -> None:
@@ -260,6 +262,91 @@ class TestSessionBootstrap(unittest.TestCase):
         res_legacy = SessionBootstrap(vault_root=self.vault_root).run()
         self.assertEqual(res_legacy["status"], "READY")
         self.assertEqual(res_legacy["skills_eval_alert"], [])
+
+    def test_last_handoff_reads_latest_session_log(self) -> None:
+        """Pozytywny odczyt sekcji Handoff z najnowszego Dziennika Sesji."""
+        logs_dir_old = self.vault_root / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "11"
+        logs_dir_new = self.vault_root / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "12"
+        logs_dir_old.mkdir(parents=True, exist_ok=True)
+        logs_dir_new.mkdir(parents=True, exist_ok=True)
+
+        (logs_dir_old / "2026-11-30-18-00_adam_stara.md").write_text(
+            "# Dziennik\n\n## 4. Punkt Startowy Kolejnej Sesji (Handoff)\nStary handoff\n",
+            encoding="utf-8",
+        )
+        (logs_dir_new / "2026-12-05-14-40_adam_sesja-3.md").write_text(
+            "# Dziennik\n\n## 3. Kluczowe Decyzje\nOK\n\n"
+            "## 4. Punkt Startowy Kolejnej Sesji (Handoff)\nDrenaż 1 elementu i testy PR-021.\n",
+            encoding="utf-8",
+        )
+
+        res = SessionBootstrap(vault_root=self.vault_root).run()
+        self.assertEqual(
+            res["last_handoff"],
+            {
+                "file": "08 Zespół AI/Dzienniki Sesji/2026/12/2026-12-05-14-40_adam_sesja-3.md",
+                "content": "Drenaż 1 elementu i testy PR-021.",
+            },
+        )
+
+    def test_last_handoff_respects_custom_config_room_path(self) -> None:
+        """Ścieżka do Dzienników Sesji jest pobierana z ConfigManager, nie na sztywno."""
+        custom_ai_dir = self.vault_root / "99 AI Custom"
+        (self.vault_root / "08 Zespół AI").rename(custom_ai_dir)
+        cfg_path = self.vault_root / "lab.config.toml"
+        cfg_text = cfg_path.read_text(encoding="utf-8").replace(
+            'path = "08 Zespół AI"', 'path = "99 AI Custom"'
+        )
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+
+        logs_dir = custom_ai_dir / "Dzienniki Sesji" / "2026" / "12"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "2026-12-05-16-00_adam_custom.md").write_text(
+            "## 4. Punkt Startowy Kolejnej Sesji (Handoff)\nKontynuacja w custom pokoju.\n",
+            encoding="utf-8",
+        )
+
+        handoff = SessionBootstrap(vault_root=self.vault_root).read_last_handoff()
+        self.assertEqual(
+            handoff,
+            {
+                "file": "99 AI Custom/Dzienniki Sesji/2026/12/2026-12-05-16-00_adam_custom.md",
+                "content": "Kontynuacja w custom pokoju.",
+            },
+        )
+
+    def test_last_handoff_missing_dir_or_empty(self) -> None:
+        """Brak katalogu Dzienniki Sesji lub brak plików zwraca None."""
+        bootstrap = SessionBootstrap(vault_root=self.vault_root)
+        self.assertIsNone(bootstrap.read_last_handoff())
+
+        empty_dir = self.vault_root / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "12"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(bootstrap.read_last_handoff())
+
+    def test_last_handoff_missing_section_returns_none(self) -> None:
+        """Dziennik bez sekcji Handoff zwraca None."""
+        logs_dir = self.vault_root / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "12"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "2026-12-05-14-40_adam_bez-handoff.md").write_text(
+            "# Dziennik\n\n## 1. Cel\nBrak sekcji 4.\n",
+            encoding="utf-8",
+        )
+
+        self.assertIsNone(SessionBootstrap(vault_root=self.vault_root).read_last_handoff())
+
+    def test_last_handoff_io_error_returns_none(self) -> None:
+        """Błąd I/O podczas odczytu dziennika zwraca bezpiecznie None."""
+        from unittest.mock import patch
+
+        logs_dir = self.vault_root / "08 Zespół AI" / "Dzienniki Sesji" / "2026" / "12"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_file = logs_dir / "2026-12-05-14-40_adam_ioerr.md"
+        log_file.write_text("## 4. Punkt Startowy Kolejnej Sesji (Handoff)\nTest\n", encoding="utf-8")
+
+        bootstrap = SessionBootstrap(vault_root=self.vault_root)
+        with patch.object(Path, "read_text", side_effect=OSError("I/O error")):
+            self.assertIsNone(bootstrap.read_last_handoff())
 
 
 if __name__ == "__main__":

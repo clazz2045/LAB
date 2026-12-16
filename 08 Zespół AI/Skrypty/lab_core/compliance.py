@@ -23,11 +23,18 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from lab_core.config import ConfigError, ConfigManager
+from lab_core.constants import COORDINATOR_READ_LIMIT
 from lab_core.env import EnvironmentError as LabEnvError, find_vault_root
+from lab_core.pre_tool_guard import (
+    _extract_patch_paths,
+    is_allowed_coordinator_write,
+    is_internal_session_file,
+)
 
 sys.dont_write_bytecode = True
 
-MAX_READS_BEFORE_INVOKE = 3
+MAX_READS_BEFORE_INVOKE = COORDINATOR_READ_LIMIT
 
 READ_TOOLS = frozenset({
     "read_file", "view_file", "grep", "grep_search", "find", "find_by_name",
@@ -161,7 +168,72 @@ def classify_call(tc: Dict[str, Any]) -> str:
     return "other"
 
 
-def check_session_compliance(transcript_path: Path) -> Dict[str, Any]:
+def _resolve_vault_root(vault_root: Optional[Path]) -> Path:
+    if vault_root is not None:
+        return Path(vault_root).resolve()
+    try:
+        return find_vault_root().resolve()
+    except LabEnvError:
+        return Path.cwd().resolve()
+
+
+def _resolve_read_limit(vault_root: Optional[Path], read_limit: Optional[int]) -> int:
+    if read_limit is not None and read_limit > 0:
+        return int(read_limit)
+    if vault_root is not None:
+        try:
+            cfg = ConfigManager(vault_root=Path(vault_root))
+            val = int(cfg.coordinator_guard.coordinator_read_limit)
+            if val > 0:
+                return val
+        except (ConfigError, OSError, ValueError):
+            pass
+    return COORDINATOR_READ_LIMIT
+
+
+def _extract_tool_target_path(tc: Dict[str, Any]) -> str:
+    args = _call_args(tc)
+    return str(
+        args.get("Path")
+        or args.get("path")
+        or args.get("file_path")
+        or args.get("FilePath")
+        or args.get("TargetFile")
+        or args.get("AbsolutePath")
+        or ""
+    ).strip()
+
+
+def _is_user_turn_step(step: Dict[str, Any]) -> bool:
+    if _is_claude_code_step(step):
+        msg = step["message"]
+        if msg.get("role") != "user":
+            return False
+        content = msg.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            return any(not (isinstance(b, dict) and b.get("type") == "tool_result") for b in content)
+        return False
+    return step.get("source") == "USER_EXPLICIT" or step.get("type") == "USER_INPUT"
+
+
+def _is_allowed_write_call(tc: Dict[str, Any], root: Path) -> bool:
+    args = _call_args(tc)
+    raw_path = _extract_tool_target_path(tc)
+    patch_text = str(args.get("patch") or args.get("input") or args.get("diff") or "")
+    patch_paths = _extract_patch_paths(patch_text) if patch_text else []
+    all_targets = ([raw_path] if raw_path else []) + patch_paths
+    if not all_targets:
+        return False
+    return all(is_allowed_coordinator_write(p, root) for p in all_targets)
+
+
+def check_session_compliance(
+    transcript_path: Path,
+    vault_root: Optional[Path] = None,
+    read_limit: Optional[int] = None,
+) -> Dict[str, Any]:
     """Skanuje transkrypt sesji głównej. Zwraca raport z listą naruszeń."""
     tpath = Path(transcript_path)
     files = transcript_files(tpath)
@@ -183,24 +255,49 @@ def check_session_compliance(transcript_path: Path) -> Dict[str, Any]:
         report["status"] = "violation"
         return report
 
-    reads = 0
+    root = _resolve_vault_root(vault_root)
+    limit = _resolve_read_limit(vault_root, read_limit)
+
+    reads_before_first_invoke = 0
+    consecutive_reads = 0
+    max_consecutive_reads = 0
     invoked = False
     writes: List[str] = []
-    for step_idx, tc in iter_tool_calls(files[0]):
-        kind = classify_call(tc)
-        if kind == "invoke":
-            invoked = True
-            report["invoke_count"] += 1
-        elif kind == "read" and not invoked:
-            reads += 1
-        elif kind == "write":
-            writes.append(f"krok {step_idx}: {tc.get('name')}")
-    report["reads_before_first_invoke"] = reads
+
+    for n, step in enumerate(iter_steps(files[0])):
+        if _is_user_turn_step(step):
+            consecutive_reads = 0
+            continue
+        if not _is_claude_code_step(step) and step.get("source") in ("USER_EXPLICIT", "SYSTEM"):
+            continue
+
+        raw_idx = step.get("step_index", n)
+        step_idx = int(raw_idx) if isinstance(raw_idx, int) else n
+        for tc in step_tool_calls(step):
+            kind = classify_call(tc)
+            if kind == "invoke":
+                invoked = True
+                consecutive_reads = 0
+                report["invoke_count"] += 1
+            elif kind == "read":
+                raw_path = _extract_tool_target_path(tc)
+                if raw_path and is_internal_session_file(raw_path, root):
+                    continue
+                consecutive_reads += 1
+                if consecutive_reads > max_consecutive_reads:
+                    max_consecutive_reads = consecutive_reads
+                if not invoked:
+                    reads_before_first_invoke += 1
+            elif kind == "write":
+                if not _is_allowed_write_call(tc, root):
+                    writes.append(f"krok {step_idx}: {tc.get('name')}")
+
+    report["reads_before_first_invoke"] = reads_before_first_invoke
     report["write_calls"] = len(writes)
 
-    if reads > MAX_READS_BEFORE_INVOKE:
+    if max_consecutive_reads > limit:
         report["violations"].append(
-            f"{reads} odczytów plików przed pierwszym invoke_subagent (limit {MAX_READS_BEFORE_INVOKE})."
+            f"{max_consecutive_reads} kolejnych odczytów plików (limit {limit})."
             + ("" if report["invoke_count"] else " Brak jakiegokolwiek invoke_subagent w sesji.")
         )
     if writes:
@@ -440,7 +537,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if path is None:
         print("[compliance] Brak ścieżki transkryptu (--transcript-path / LAB_TRANSCRIPT_PATH).", file=sys.stderr)
         return 2
-    report = check_session_compliance(path)
+    vault_root: Optional[Path] = None
+    try:
+        vault_root = find_vault_root()
+    except LabEnvError:
+        vault_root = None
+    report = check_session_compliance(path, vault_root=vault_root)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

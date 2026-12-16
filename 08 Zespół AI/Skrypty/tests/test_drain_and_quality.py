@@ -938,6 +938,29 @@ class TestWisprUrlIngestVariantB(BaseSandboxTest):
         final_notes_count = len(list(self.assets_notes_dir.glob("*.md")))
         self.assertEqual(initial_notes_count, final_notes_count, "Liczba notatek w Zasobach nie powinna wzrosnąć (brak duplikatu).")
 
+    def test_wispr_flow_note_no_duplicates_for_live_url_variant(self) -> None:
+        """Deduplikacja rozpoznaje ten sam film między formatem /live/<ID> a watch?v=<ID>."""
+        existing_card = self.assets_notes_dir / "Wideo – Istniejacy Live (Autor).md"
+        existing_card.write_text(
+            "---\ntype: note\nnote_type: reference\nstage: distilled\ncreated: 2026-11-18\n"
+            "source_url: https://www.youtube.com/live/LIVEVID1234\nconsumed: false\n---\n"
+            "# Wideo – Istniejacy Live\n\n> [!info] Metadane źródłowe\n\n## 💡 Esencja\nTreść\n\n## 🔗 Powiązania\n- [[06 Zasoby/Notatki]]\n",
+            encoding="utf-8",
+        )
+
+        test_file = self.inbox_dir / "Wispr_2026-11-18_1230_LiveDuplicate.md"
+        test_file.write_text(
+            "---\ntype: raw-capture\nsource: wispr-flow\n---\n"
+            "Powtórka tego live: https://www.youtube.com/watch?v=LIVEVID1234",
+            encoding="utf-8",
+        )
+
+        initial_notes_count = len(list(self.assets_notes_dir.glob("*.md")))
+        self.drainer.archive_item(test_file.name)
+
+        final_notes_count = len(list(self.assets_notes_dir.glob("*.md")))
+        self.assertEqual(initial_notes_count, final_notes_count, "Wariant /live/ oraz watch?v= nie powinien tworzyć duplikatu.")
+
 
 if __name__ == "__main__":
     unittest.main()

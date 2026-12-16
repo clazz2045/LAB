@@ -21,7 +21,6 @@ topics: []
 > - **Autor / Źródło:** {{AUTHOR}}
 {{DURATION_LINE}}> - **Link źródłowy:** [Wideo YouTube]({{SOURCE_URL}})
 > - **Status opracowania:** {{STAGE_STATUS}}
-> - **Status lektury:** 🔴 Oczekuje na weryfikację (`consumed: false`)
 
 ---
 
@@ -43,7 +42,7 @@ topics: []
 
 ---
 
-## 💡 Implikacje i Zastosowanie w Systemie LAB
+## 🚀 Implikacje i Wnioski
 
 {{SECTION_IMPLICATIONS}}
 

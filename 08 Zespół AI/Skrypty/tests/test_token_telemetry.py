@@ -584,6 +584,39 @@ class TestCLIIntegration(unittest.TestCase):
         self.assertEqual(metrics.limit, 150_000)
         self.assertEqual(metrics.total_context_tokens, 1000)
 
+    def test_resolve_instance_name_and_terminal_summary_header(self) -> None:
+        from unittest.mock import patch
+        from lab_core.telemetry import resolve_instance_name
+
+        custom_vault = Path(self.tmp_dir.name) / "FabrykaVault"
+        custom_vault.mkdir(parents=True)
+        cfg_txt = (_vault_root / "lab.config.toml").read_text(encoding="utf-8")
+        (custom_vault / "lab.config.toml").write_text(
+            cfg_txt.replace('instance_name = "LAB"', 'instance_name = "Fabryka"', 1),
+            encoding="utf-8",
+        )
+        self.assertEqual(resolve_instance_name(vault_root=custom_vault), "Fabryka")
+
+        empty_vault = Path(self.tmp_dir.name) / "NoConfigVault"
+        empty_vault.mkdir(parents=True)
+        self.assertEqual(resolve_instance_name(vault_root=empty_vault), "LAB")
+
+        metrics = TokenMetrics(
+            input_tokens=100,
+            cache_read_tokens=200,
+            output_tokens=50,
+            total_context_tokens=300,
+            limit=150_000,
+            percentage=0.2,
+            zone=ZONE_COMFORT,
+            zone_icon=ICON_COMFORT,
+            zone_display="🟢 Komfortowa",
+        )
+        with patch("lab_core.telemetry.resolve_instance_name", return_value="Fabryka"):
+            summary = format_terminal_summary(metrics)
+        self.assertIn("Fabryka • TELEMETRIA OKNA KONTEKSTOWEGO SESJI (PZW)", summary)
+        self.assertNotIn("LAB 3.0 • TELEMETRIA", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

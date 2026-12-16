@@ -95,6 +95,35 @@ class HandoffValidationError(Exception):
     """Wymagane podanie konkretnego punktu startowego (handoff) dla kolejnej sesji."""
 
 
+class EmptyAgendaThreadsError(Exception):
+    """Sekcja głównych wątków w aktywnej Agendzie Roboczej jest pusta."""
+
+
+EMPTY_AGENDA_THREADS_MSG = (
+    "BLOKADA: Sekcja '🎯 Główne Wątki Robocze na Dziś' w Agendzie Roboczej jest pusta. "
+    "Uzupełnij ją przed checkpointem (lub użyj --force)."
+)
+
+
+def count_agenda_thread_entries(section_body: str) -> int:
+    """Zlicza wpisy/wątki (- [ ], - [x], - ...) w treści sekcji '## 🎯 Główne Wątki Robocze na Dziś'."""
+    if not section_body:
+        return 0
+    cleaned = re.sub(r"<!--.*?-->", "", section_body, flags=re.DOTALL)
+    count = 0
+    for line in cleaned.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith("- "):
+            continue
+        rest = stripped[2:].strip()
+        m = re.match(r"^\[[ xX]?\]\s*(.*)$", rest)
+        if m:
+            rest = m.group(1).strip()
+        if rest:
+            count += 1
+    return count
+
+
 def validate_handoff(handoff: Optional[str]) -> Tuple[bool, Optional[str]]:
     """Deterministyczna walidacja punktu startowego sesji N+1 (Fail-Closed)."""
     error_msg = "BŁĄD CHECKPOINTU: Wymagane podanie konkretnego punktu startowego (handoff) dla kolejnej sesji."
@@ -286,6 +315,7 @@ class SessionCheckpoint:
                 "section_found": False,
                 "open_tasks": [],
                 "unprocessed_thought_blocks": 0,
+                "thread_entries_count": 0,
             }
 
         if not ws_dir.is_dir():
@@ -294,6 +324,7 @@ class SessionCheckpoint:
                 "section_found": False,
                 "open_tasks": [],
                 "unprocessed_thought_blocks": 0,
+                "thread_entries_count": 0,
             }
 
         agendas: List[Tuple[datetime.date, Path]] = []
@@ -315,6 +346,7 @@ class SessionCheckpoint:
                 "section_found": False,
                 "open_tasks": [],
                 "unprocessed_thought_blocks": 0,
+                "thread_entries_count": 0,
             }
 
         agendas.sort(key=lambda x: x[0], reverse=True)
@@ -329,6 +361,7 @@ class SessionCheckpoint:
                 "section_found": False,
                 "open_tasks": [],
                 "unprocessed_thought_blocks": 0,
+                "thread_entries_count": 0,
             }
 
         section_body = extract_agenda_section(content, "threads")
@@ -341,6 +374,7 @@ class SessionCheckpoint:
             "section_found": bool(section_body),
             "open_tasks": open_tasks,
             "unprocessed_thought_blocks": len(unprocessed_thoughts),
+            "thread_entries_count": count_agenda_thread_entries(section_body),
         }
 
     def check_project_progress_sync(
@@ -519,7 +553,7 @@ tags:
 ---
 
 ## 1. Cel i Zakres Sesji
-Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralności skarbca LAB 3.0.
+Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralności skarbca {self.config.instance_name}.
 
 ---
 
@@ -556,6 +590,7 @@ Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralno�
         transcript_path: Optional[Union[str, Path]] = None,
         violation_note: Optional[str] = None,
         handoff: Optional[str] = None,
+        force: bool = False,
     ) -> SessionReceipt:
         """Przeprowadza pełen proces checkpointu: weryfikacja jakości, audyt zgodności, log sesji i kwit.
 
@@ -593,6 +628,14 @@ Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralno�
                 "BŁĄD CHECKPOINTU: Wymagane podanie konkretnego punktu startowego (handoff) dla kolejnej sesji."
             )
 
+        agenda_check = self.check_active_agenda()
+        if (
+            not force
+            and agenda_check.get("agenda_file")
+            and int(agenda_check.get("thread_entries_count", 0) or 0) == 0
+        ):
+            raise EmptyAgendaThreadsError(EMPTY_AGENDA_THREADS_MSG)
+
         from lab_core.compliance import (
             check_session_compliance, find_session_transcript, missing_transcript_report, transcript_path_rejection,
         )
@@ -606,7 +649,15 @@ Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralno�
         if rejection is not None:
             compliance: Dict[str, Any] = missing_transcript_report(f"Transkrypt odrzucony (fail-closed): {rejection}.")
         else:
-            compliance = check_session_compliance(t_path) if t_path is not None else missing_transcript_report()
+            compliance = (
+                check_session_compliance(
+                    t_path,
+                    vault_root=self.vault_root,
+                    read_limit=self.config.coordinator_guard.coordinator_read_limit,
+                )
+                if t_path is not None
+                else missing_transcript_report()
+            )
         if compliance.get("status") != "ok" and not (violation_note and violation_note.strip()):
             raise ComplianceAnnotationRequired(compliance)
 
@@ -673,7 +724,6 @@ Zamknięcie okna roboczego sesji, synchronizacja stanu i weryfikacja integralno�
         rel_log_path = str(log_file.relative_to(self.vault_root)) if not dry_run else f"08 Zespół AI/Dzienniki Sesji/{now.strftime('%Y/%m')}/{session_id}.md"
 
         sig = calculate_signature(session_id, timestamp_iso, len(modified_files), vault_status)
-        agenda_check = self.check_active_agenda()
         warnings = self.check_project_progress_sync(
             modified_files, agenda_rel_path=agenda_check.get("agenda_file")
         )
@@ -817,6 +867,7 @@ def main() -> int:
     parser.add_argument("--transcript-path", default=None, help="transcript.jsonl sesji głównej (lub LAB_TRANSCRIPT_PATH) do audytu zgodności")
     parser.add_argument("--violation-note", default=None, help="Adnotacja wymagana, gdy audyt wykryje naruszenie Reguły 8")
     parser.add_argument("--handoff", default=None, help="Konkretny punkt startowy (handoff) dla kolejnej sesji (min. 25 znaków)")
+    parser.add_argument("--force", action="store_true", help="Pomiń blokadę pustej sekcji głównych wątków w Agendzie Roboczej")
     args = parser.parse_args()
 
     try:
@@ -851,8 +902,14 @@ def main() -> int:
         receipt = cp.run_checkpoint(
             slug=args.slug, hours=args.hours, dry_run=args.dry_run,
             transcript_path=args.transcript_path, violation_note=args.violation_note,
-            handoff=args.handoff,
+            handoff=args.handoff, force=args.force,
         )
+    except EmptyAgendaThreadsError as ex:
+        if args.json:
+            print(json.dumps({"status": "error", "message": str(ex)}, indent=2, ensure_ascii=False))
+        else:
+            print(str(ex), file=sys.stderr)
+        return 1
     except HandoffValidationError as ex:
         if args.json:
             print(json.dumps({"status": "error", "message": str(ex)}, indent=2, ensure_ascii=False))

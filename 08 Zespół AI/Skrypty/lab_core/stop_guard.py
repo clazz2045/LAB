@@ -385,8 +385,9 @@ def _resolve_db_and_logs(
     if resolved_root is None:
         try:
             from lab_core.env import find_vault_root
-            resolved_root = find_vault_root(_scripts_dir)
-        except Exception:
+            resolved_root = find_vault_root(_script_dir)
+        except Exception as e:
+            _log_error(f"Błąd rozwiązywania vault_root w stop_guard: {e}")
             resolved_root = None
 
     db_path: Optional[Path] = None
@@ -414,8 +415,16 @@ def find_unregistered_turn_subagents(
     transcript_path: Optional[str],
     vault_root: Optional[Path] = None,
 ) -> List[str]:
-    """Zwraca listę subagent_id z SYSTEM_MESSAGE w bieżącej turze, które nie mają wpisu w subagent_dispatches."""
-    steps = _load_transcript_steps(transcript_path)
+    """Zwraca listę subagent_id z SYSTEM_MESSAGE w bieżącej turze bez zaakceptowanego wpisu w subagent_dispatches."""
+    effective_path = transcript_path
+    if transcript_path:
+        tp = Path(transcript_path).resolve()
+        full_tp = tp.parent / "transcript_full.jsonl"
+        if tp.name == "transcript.jsonl" and full_tp.is_file():
+            effective_path = str(full_tp)
+    steps = _load_transcript_steps(effective_path)
+    if not steps and effective_path != transcript_path:
+        steps = _load_transcript_steps(transcript_path)
     if not steps:
         return []
 
@@ -468,7 +477,7 @@ def find_unregistered_turn_subagents(
                 return turn_subagent_ids
             rows = conn.execute(
                 "SELECT DISTINCT subagent_id FROM subagent_dispatches "
-                "WHERE subagent_id IS NOT NULL AND subagent_id != '';"
+                "WHERE subagent_id IS NOT NULL AND subagent_id != '' AND status = 'accepted';"
             ).fetchall()
             registered = {str(r[0]).strip() for r in rows if r[0]}
             return [sid for sid in turn_subagent_ids if sid not in registered]
@@ -601,8 +610,9 @@ def evaluate_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         ids_str = ", ".join(unregistered_subagents[:5])
         reason = (
             f"LAB GOVERNANCE GUARD (Reguła 8 - Stop Hook): Wykryto odpowiedź subagenta w bieżącej turze "
-            f"({ids_str}) bez wpisu w rejestrze `subagent_dispatches` (`lab_master.db`). "
-            "Zarejestruj destylat przez `PYTHONPATH=\"08 Zespół AI/Skrypty\" python3 -m lab_core.subagents --auto-bind ...`."
+            f"({ids_str}) bez zaakceptowanego wpisu w rejestrze `subagent_dispatches` (`lab_master.db`). "
+            "Zarejestruj destylat przez `PYTHONPATH=\"08 Zespół AI/Skrypty\" python3 -m lab_core.subagents "
+            "--agent <Rola> --task-type <typ> --subagent-id <id> --auto-bind --skill <slug|none>`."
         )
         return {"decision": "continue", "reason": reason}
 

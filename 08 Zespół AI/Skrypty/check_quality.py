@@ -47,6 +47,7 @@ from lab_core.quality import (
     RoomsInspector,
     SkillsInspector,
     SubagentsPolicyInspector,
+    TestCoverageInspector,
     WorkshopAndThoughtsInspector,
     ZeroPipInspector,
 )
@@ -85,6 +86,7 @@ class QualityChecker:
             PortabilityInspector(),
             EnginePurityInspector(),
             ZeroPipInspector(),
+            TestCoverageInspector(),
             SkillsInspector(),
         ]
 
@@ -114,6 +116,10 @@ class QualityChecker:
             "skill_consistency_errors": 0,
             "zero_pip_checked_files": 0,
             "zero_pip_violations": 0,
+            "test_coverage_total_scripts": 0,
+            "test_coverage_covered_scripts": 0,
+            "test_coverage_legacy_missing": 0,
+            "test_coverage_errors": 0,
         }
 
         ctx = QualityContext(
@@ -228,6 +234,7 @@ def render_terminal_report(
         f"  - Przenośność konfiguracji:    {'🟢 CZYSTA' if report.stats.get('portability_violations', 0) == 0 else '🔴 BŁĄD'}",
         f"  - Czystość jądra (Allowlist):  {'🟢 CZYSTA' if report.stats.get('engine_purity_violations', 0) == 0 else '🔴 BŁĄD'}",
         f"  - Czystość Zero-Pip (AST):     {'🟢 CZYSTA' if report.stats.get('zero_pip_violations', 0) == 0 else '🔴 BŁĄD'} ({report.stats.get('zero_pip_checked_files', 0)} plików .py)",
+        f"  - Pokrycie testami (unittest): {report.stats.get('test_coverage_covered_scripts', 0)}/{report.stats.get('test_coverage_total_scripts', 0)} z test_<nazwa>.py (legacy: {report.stats.get('test_coverage_legacy_missing', 0)}, błędy: {report.stats.get('test_coverage_errors', 0)})",
         f"  - Półka skilli (Zespół AI):    {report.stats.get('skills_shelf_valid', 0)}/{report.stats.get('skills_shelf_count', 0)} poprawnych (projekty custom: {report.stats.get('custom_skill_projects', 0)})",
         "-" * 64,
     ]

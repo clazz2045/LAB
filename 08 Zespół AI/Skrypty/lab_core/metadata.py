@@ -35,6 +35,8 @@ DEFAULT_USER_AGENT = (
 )
 
 YOUTUBE_DOMAINS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+YOUTUBE_PATH_PREFIXES = {"shorts", "live", "embed"}
+YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11,16}$")
 URL_REGEX = re.compile(r'https?://[^\s)\]>"\']+', re.IGNORECASE)
 
 
@@ -52,30 +54,30 @@ def extract_urls(text: str) -> List[str]:
 
 
 def extract_youtube_video_id(url: str) -> Optional[str]:
-    """Ekstrahuje 11-znakowy identyfikator wideo YouTube z różnych formatów URL."""
+    """Ekstrahuje identyfikator wideo YouTube z różnych formatów URL."""
     parsed = urllib.parse.urlparse(url)
     hostname = (parsed.hostname or "").lower()
     if hostname not in YOUTUBE_DOMAINS:
         return None
 
-    path = parsed.path
+    parts = [p for p in parsed.path.split("/") if p]
+    candidate: Optional[str] = None
+
     if hostname == "youtu.be":
         # np. https://youtu.be/JOJ5zihcd6Q
-        parts = [p for p in path.split("/") if p]
-        return parts[0] if parts else None
+        candidate = parts[0] if parts else None
+    elif len(parts) >= 2 and parts[0] in YOUTUBE_PATH_PREFIXES:
+        # np. https://www.youtube.com/shorts/JOJ5zihcd6Q, /live/..., /embed/...
+        candidate = parts[1]
+    else:
+        # np. https://www.youtube.com/watch?v=JOJ5zihcd6Q
+        qs = urllib.parse.parse_qs(parsed.query)
+        v_param = qs.get("v")
+        if v_param:
+            candidate = v_param[0]
 
-    if "/shorts/" in path:
-        # np. https://www.youtube.com/shorts/JOJ5zihcd6Q
-        parts = [p for p in path.split("/") if p]
-        idx = parts.index("shorts") if "shorts" in parts else -1
-        if idx != -1 and idx + 1 < len(parts):
-            return parts[idx + 1]
-
-    # np. https://www.youtube.com/watch?v=JOJ5zihcd6Q
-    qs = urllib.parse.parse_qs(parsed.query)
-    v_param = qs.get("v")
-    if v_param:
-        return v_param[0]
+    if candidate and YOUTUBE_VIDEO_ID_RE.match(candidate):
+        return candidate
 
     return None
 

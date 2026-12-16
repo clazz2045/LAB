@@ -73,7 +73,7 @@ class TestMailToLab(unittest.TestCase):
         md_text, title = format_mail_markdown(data)
         self.assertEqual(title, "Nowe rozliczenie za gaz")
         self.assertIn("type: email-capture", md_text)
-        self.assertIn("consumed: false", md_text)
+        self.assertNotIn("consumed:", md_text)
         self.assertIn("BOK PGNiG", md_text)
         self.assertIn("faktura.pdf", md_text)
         self.assertIn("message://", md_text)
@@ -111,7 +111,7 @@ class TestMailToLab(unittest.TestCase):
 
         content = created_files[0].read_text(encoding="utf-8")
         self.assertIn("Oferta Ubezpieczenia TUZ 2027", content)
-        self.assertIn("consumed: false", content)
+        self.assertNotIn("consumed:", content)
 
     def test_export_collision_handles_unique_timestamp(self) -> None:
         mock = {
@@ -152,9 +152,13 @@ class TestMailToLab(unittest.TestCase):
         created = list(inbox_dir.glob("*_Mail_Tylko_Do_Schowka*.md"))
         self.assertEqual(len(created), 0)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_format_mail_markdown_omits_consumed_in_yaml(self) -> None:
+        """Negatywny/brzegowy: email-capture nie generuje klucza consumed: w nagłówku YAML nawet dla minimalnych danych."""
+        md_empty, title_empty = format_mail_markdown({})
+        self.assertEqual(title_empty, "Wiadomość bez tematu")
+        frontmatter = md_empty.split("---", 2)[1]
+        self.assertIn("type: email-capture", frontmatter)
+        self.assertNotIn("consumed:", frontmatter)
 
     def test_sanitize_mail_content_unicode_separators(self) -> None:
         from lab_core.mail import sanitize_mail_content
@@ -168,3 +172,7 @@ if __name__ == "__main__":
         self.assertIn("Linia 1\nLinia 2", cleaned)
         self.assertIn("Akapit 2\nDOS Linia", cleaned)
         self.assertIn("Mac Linia ze spacją", cleaned)
+
+
+if __name__ == "__main__":
+    unittest.main()
